@@ -925,6 +925,7 @@ export function TakeHomeApp({ initialReceipt }: TakeHomeAppProps) {
             key={selectedRoute.routeKey}
             route={selectedRoute}
             inputAmount={receipt.input.inputAmount}
+            simplePrices={receipt.replaySnapshot.simplePrices}
             quoteOutOfSync={!isQuoteInSync}
             marketStale={liveSnapshotStale}
           />

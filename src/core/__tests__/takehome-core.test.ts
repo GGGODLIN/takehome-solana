@@ -2,18 +2,25 @@ import { describe, expect, it } from 'vitest';
 import {
   applyOnChainProbeResult,
   attestExchangeCreditReceived,
+  buildPlanStorageKey,
   buildSolanaPayUri,
   CASHOUT_ASSETS,
+  computeIndicativeNetTakeHomeLocal,
   computeSafeProbeAmount,
+  computeSellAssetUsdPrice,
   createSafeCashoutPlan,
+  doesPlanMatchQuote,
   evaluateCashoutRoutes,
   getOffRampById,
   isRemainderUnlocked,
   isValidSolanaAddress,
+  loadPlansMapFromStorage,
   markRemainderCompleted,
   OFFRAMP_REGISTRY,
   parseDecimalToAtomic,
   replayQuoteReceipt,
+  savePlanToStorage,
+  STORAGE_MAP_KEY,
   toAtomicUnits,
   updateDepositAddressAndResetProbe,
   verifyProbeTransactions,
@@ -21,6 +28,7 @@ import {
   type JupiterSwapQuote,
   type MarketSnapshot,
   type ParsedSolanaTxForVerification,
+  type StorageLike,
 } from '../index';
 
 const MOCK_NOW = '2026-12-07T03:00:00.000Z';
@@ -621,5 +629,222 @@ describe('TakeHome pure core — Exact Atomic Splitting, State Machine & Solana 
       expectedDestinationAta: DEST_ATA,
     });
     expect(ambiguous.status).toBe('AMBIGUOUS');
+  });
+});
+
+function createMemoryStorage(initial: Record<string, string> = {}): StorageLike & { store: Record<string, string> } {
+  const store: Record<string, string> = { ...initial };
+  return {
+    store,
+    getItem: (k: string) => (k in store ? store[k]! : null),
+    setItem: (k: string, v: string) => {
+      store[k] = v;
+    },
+  };
+}
+
+describe('TakeHome R4 regression suite — plan storage, quote matching, shared USD & fee parity', () => {
+  const DEPOSIT_ADDR = '9xQeWvG816bUx9EPjHmaT23yvVM2ZWbrrpZb9PusVFin';
+  const PROBE_REF = '7xKXtg2CW87d97TXJSDpbD5jBkheTqA83TZRuJosgAsU';
+  const REM_REF = '4Nd1mBQtrMJVYVfKf2PJy9NZUZdTAsp7D4xWLs4gDB4T';
+
+  it('rejects reusing a 3 SOL confirmed swap plan for a 1 SOL re-quote, while preserving unconfirmed real swap plans for the same 3 SOL amount', () => {
+    const market = makeMarket([
+      makeTicker({
+        exchangeId: 'okex',
+        exchangeName: 'OKX',
+        coinId: 'usd-coin',
+        base: 'USDC',
+        target: 'EUR',
+        last: 0.925,
+        bidAskSpreadPct: 0.04,
+        costToMoveDownUsd: 500_000,
+      }),
+    ]);
+    const swap3Sol: JupiterSwapQuote = {
+      inputAsset: 'SOL',
+      outputAsset: 'USDC',
+      inputMint: CASHOUT_ASSETS.SOL.mint,
+      outputMint: CASHOUT_ASSETS.USDC.mint,
+      inAmountAtomic: '3000000000',
+      outAmountAtomic: '300000000',
+      otherAmountThresholdAtomic: '298500000',
+      priceImpactPct: 0.01,
+      slippageBps: 50,
+      contextSlot: 310_000_000,
+      fetchedAt: MOCK_NOW,
+      source: 'live-jupiter',
+    };
+    const receipt3Sol = evaluateCashoutRoutes({
+      fiat: 'EUR',
+      inputAsset: 'SOL',
+      inputAmount: 3,
+      userRegion: 'EEA',
+      market,
+      swapQuotes: [swap3Sol],
+      nowIso: MOCK_NOW,
+    });
+    const route = receipt3Sol.rankedRoutes[0]!;
+
+    // Confirmed 3 SOL swap plan MUST NOT match a 1 SOL quote (prevents stale 299 USDC link!)
+    const confirmed3SolPlan = createSafeCashoutPlan({
+      planId: 'plan-3sol-confirmed',
+      mode: 'real',
+      route,
+      inputAmount: 3,
+      swapAmountConfirmedByUser: true,
+      totalSellAmount: 300,
+      depositAddress: DEPOSIT_ADDR,
+      probeReference: PROBE_REF,
+      remainderReference: REM_REF,
+      nowIso: MOCK_NOW,
+    });
+    expect(doesPlanMatchQuote(confirmed3SolPlan, route, '3000000000', '300000000')).toBe(true);
+    expect(doesPlanMatchQuote(confirmed3SolPlan, route, '1000000000', '100000000')).toBe(false);
+
+    // Unconfirmed real swap plan with locked address MUST restore on reload for the SAME 3 SOL amount
+    const pendingSwapPlan = createSafeCashoutPlan({
+      planId: 'plan-3sol-pending',
+      mode: 'real',
+      route,
+      inputAmount: 3,
+      swapAmountConfirmedByUser: false,
+      totalSellAmount: 300,
+      depositAddress: DEPOSIT_ADDR,
+      probeReference: PROBE_REF,
+      remainderReference: REM_REF,
+      nowIso: MOCK_NOW,
+    });
+    expect(doesPlanMatchQuote(pendingSwapPlan, route, '3000000000', '300000000')).toBe(true);
+    expect(doesPlanMatchQuote(pendingSwapPlan, route, '1000000000', '100000000')).toBe(false);
+  });
+
+  it('gives legacy v3 precedence over v2 and isolates corrupt legacy JSON without erasing other routes', () => {
+    const market = makeMarket([
+      makeTicker({ exchangeId: 'okex', exchangeName: 'OKX', target: 'EUR', last: 0.92 }),
+      makeTicker({ exchangeId: 'kraken', exchangeName: 'Kraken', target: 'EUR', last: 0.919 }),
+    ]);
+    const receipt = evaluateCashoutRoutes({
+      fiat: 'EUR',
+      inputAsset: 'USDC',
+      inputAmount: 500,
+      userRegion: 'EEA',
+      market,
+      nowIso: MOCK_NOW,
+    });
+    const okxRoute = receipt.rankedRoutes.find((r) => r.exchangeId === 'okex')!;
+    const krakenRoute = receipt.rankedRoutes.find((r) => r.exchangeId === 'kraken')!;
+
+    const basePlan = createSafeCashoutPlan({
+      planId: 'plan-okx',
+      mode: 'real',
+      route: okxRoute,
+      inputAmount: 500,
+      swapAmountConfirmedByUser: true,
+      totalSellAmount: 500,
+      depositAddress: DEPOSIT_ADDR,
+      probeReference: PROBE_REF,
+      remainderReference: REM_REF,
+      nowIso: MOCK_NOW,
+    });
+    const unlockedPlan = attestExchangeCreditReceived(
+      applyOnChainProbeResult(basePlan, {
+        status: 'ONCHAIN_VERIFIED_AWAITING_CREDIT',
+        signature: 'Sig111111111111111111111111111111111111111111111111111111111111111111111111111111111111',
+        slot: 310_000_001,
+        detail: 'verified',
+        checkedAt: MOCK_NOW,
+      }),
+      MOCK_NOW,
+    );
+    const completedV3 = markRemainderCompleted(unlockedPlan, null, MOCK_NOW);
+    // Strip v3-only fields to simulate an older unlocked v2 record for the exact same route
+    const legacyV2 = { ...unlockedPlan } as Record<string, unknown>;
+    delete legacyV2.inputAmountAtomic;
+    delete legacyV2.swapAmountConfirmedByUser;
+
+    // Case 1: Both legacy v2 (unlocked) and legacy v3 (completed) exist -> completed v3 MUST win!
+    const storage1 = createMemoryStorage({
+      takehome_safe_cashout_plan_v2: JSON.stringify(legacyV2),
+      takehome_safe_cashout_plan_v3: JSON.stringify(completedV3),
+    });
+    const loaded1 = loadPlansMapFromStorage(storage1);
+    const restoredOkx = loaded1[buildPlanStorageKey(okxRoute.routeKey, '500000000')];
+    expect(restoredOkx?.remainderCompletedAt).toBe(MOCK_NOW);
+
+    // Case 2: Corrupt v2 JSON alongside valid current map -> saving another route MUST preserve OKX completed record!
+    const krakenPlan = createSafeCashoutPlan({
+      planId: 'plan-kraken',
+      mode: 'real',
+      route: krakenRoute,
+      inputAmount: 500,
+      swapAmountConfirmedByUser: true,
+      totalSellAmount: 500,
+      depositAddress: DEPOSIT_ADDR,
+      probeReference: PROBE_REF,
+      remainderReference: REM_REF,
+      nowIso: MOCK_NOW,
+    });
+    const storage2 = createMemoryStorage({
+      takehome_safe_cashout_plan_v2: '{not-valid-json',
+      [STORAGE_MAP_KEY]: JSON.stringify({
+        [buildPlanStorageKey(okxRoute.routeKey, '500000000')]: completedV3,
+      }),
+    });
+    savePlanToStorage(storage2, krakenPlan);
+    const reloaded2 = loadPlansMapFromStorage(storage2);
+    expect(reloaded2[buildPlanStorageKey(okxRoute.routeKey, '500000000')]?.remainderCompletedAt).toBe(MOCK_NOW);
+    expect(reloaded2[buildPlanStorageKey(krakenRoute.routeKey, '500000000')]?.planId).toBe('plan-kraken');
+  });
+
+  it('uses shared simplePrices USD valuation for depth checks and exact unrounded network fee for Step 3 parity', () => {
+    const simplePrices: MarketSnapshot['simplePrices'] = {
+      'usd-coin': { usd: 1.02, eur: 0.925 },
+      tether: { usd: 1.0, eur: 0.92 },
+      solana: { usd: 180.0, eur: 165.6 },
+    };
+    // When ticker.convertedLastUsd is null, shared helper MUST use simplePrices ($1.02), catching 99 * 1.02 = $100.98 > $100 depth!
+    const tickerNoUsd = makeTicker({
+      exchangeId: 'okex',
+      exchangeName: 'OKX',
+      target: 'EUR',
+      last: 0.925,
+      convertedLastUsd: null,
+      bidAskSpreadPct: 0.04,
+      costToMoveDownUsd: 100,
+    });
+    const unitUsd = computeSellAssetUsdPrice(simplePrices, 'USDC', tickerNoUsd);
+    expect(unitUsd).toBe(1.02);
+    expect(99 * unitUsd!).toBeGreaterThan(100);
+
+    // Step 3 recomputed net for 290 USDC MUST match evaluateCashoutRoutes(290 USDC) down to the exact cent!
+    const deepMarket = makeMarket(
+      [
+        makeTicker({
+          exchangeId: 'okex',
+          exchangeName: 'OKX',
+          target: 'EUR',
+          last: 0.925,
+          bidAskSpreadPct: 0.04,
+          costToMoveDownUsd: 500_000,
+        }),
+      ],
+      { simplePrices },
+    );
+    const direct290 = evaluateCashoutRoutes({
+      fiat: 'EUR',
+      inputAsset: 'USDC',
+      inputAmount: 290,
+      userRegion: 'EEA',
+      market: deepMarket,
+      nowIso: MOCK_NOW,
+    });
+    const expectedNet = direct290.rankedRoutes[0]!.breakdown!.netTakeHomeLocal;
+    const step3Net = computeIndicativeNetTakeHomeLocal({
+      route: direct290.rankedRoutes[0]!,
+      sellAmount: 290,
+      simplePrices,
+    });
+    expect(step3Net).toBe(expectedNet);
   });
 });

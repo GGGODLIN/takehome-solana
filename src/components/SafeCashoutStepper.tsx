@@ -3,7 +3,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { Keypair } from '@solana/web3.js';
 import QRCode from 'qrcode';
-import { z } from 'zod';
 import {
   AlertTriangle,
   ArrowRight,
@@ -20,129 +19,32 @@ import {
 import {
   applyOnChainProbeResult,
   attestExchangeCreditReceived,
+  buildPlanStorageKey,
   buildSolanaPayUri,
   CASHOUT_ASSETS,
+  computeIndicativeNetTakeHomeLocal,
+  computeSellAssetUsdPrice,
   createSafeCashoutPlan,
   DEMO_WALKTHROUGH_WALLET,
+  doesPlanMatchQuote,
   FIAT_CORRIDORS,
   formatAtomicToDecimal,
   isRemainderUnlocked,
   isValidSolanaAddress,
+  loadPlansMapFromStorage,
   markRemainderCompleted,
   parseDecimalToAtomic,
+  savePlanToStorage,
   updateDepositAddressAndResetProbe,
+  type MarketSnapshot,
   type RouteEvaluation,
   type SafeCashoutPlan,
 } from '@/core/index';
 
-const STORAGE_MAP_KEY = 'takehome_safe_cashout_plans_v3';
-const LEGACY_STORAGE_KEYS = ['takehome_safe_cashout_plan_v3', 'takehome_safe_cashout_plan_v2'] as const;
-
-const savedPlanV3Schema = z.object({
-  schemaVersion: z.literal('1.0.0'),
-  planId: z.string().min(1),
-  mode: z.enum(['real', 'simulated_walkthrough']),
-  routeKey: z.string().min(1),
-  offRampId: z.string().min(1),
-  exchangeName: z.string().min(1),
-  fiat: z.enum(['EUR', 'TWD', 'GBP', 'USD', 'BRL', 'TRY', 'AUD', 'INR']),
-  inputAsset: z.enum(['USDC', 'USDT', 'SOL']),
-  sellAsset: z.enum(['USDC', 'USDT', 'SOL']),
-  requiresSwap: z.boolean(),
-  inputAmountAtomic: z.string().regex(/^\d+$/),
-  swapAmountConfirmedByUser: z.boolean(),
-  totalSellAmountAtomic: z.string().regex(/^\d+$/),
-  totalSellAmount: z.number().finite().nonnegative(),
-  probeAmountAtomic: z.string().regex(/^\d+$/).nullable(),
-  probeAmount: z.number().finite().positive().nullable(),
-  remainderAmountAtomic: z.string().regex(/^\d+$/).nullable(),
-  remainderAmount: z.number().finite().positive().nullable(),
-  depositAddress: z.string(),
-  depositNetwork: z.literal('solana'),
-  probeReference: z.string().min(1),
-  remainderReference: z.string().min(1),
-  swapCompleted: z.boolean(),
-  probeStatus: z.enum([
-    'PROBE_REQUIRED',
-    'PROBE_INELIGIBLE',
-    'PENDING',
-    'RPC_UNAVAILABLE',
-    'MISMATCH',
-    'AMBIGUOUS',
-    'EXPIRED_UNVERIFIED',
-    'ONCHAIN_VERIFIED_AWAITING_CREDIT',
-    'CREDIT_USER_ATTESTED',
-  ]),
-  probeSignature: z.string().nullable(),
-  probeSlot: z.number().int().nullable(),
-  probeCheckedAt: z.string().nullable(),
-  probeDetail: z.string(),
-  creditAttestedAt: z.string().nullable(),
-  remainderSentSignature: z.string().nullable(),
-  remainderCompletedAt: z.string().nullable(),
-  updatedAt: z.string(),
-});
-
-const savedPlanV2Schema = savedPlanV3Schema.omit({
-  inputAmountAtomic: true,
-  swapAmountConfirmedByUser: true,
-});
-
-function loadPlansMap(): Record<string, SafeCashoutPlan> {
-  const map: Record<string, SafeCashoutPlan> = {};
-  try {
-    // 1. Migrate any legacy single-plan v2/v3 entry first so existing completed/in-progress progress is never lost
-    for (const legacyKey of LEGACY_STORAGE_KEYS) {
-      const legacyRaw = window.localStorage.getItem(legacyKey);
-      if (!legacyRaw) continue;
-      const legacyJson: unknown = JSON.parse(legacyRaw);
-      const v3 = savedPlanV3Schema.safeParse(legacyJson);
-      if (v3.success) {
-        map[v3.data.routeKey] = v3.data;
-        continue;
-      }
-      const v2 = savedPlanV2Schema.safeParse(legacyJson);
-      if (v2.success) {
-        map[v2.data.routeKey] = {
-          ...v2.data,
-          inputAmountAtomic: v2.data.totalSellAmountAtomic,
-          swapAmountConfirmedByUser: v2.data.requiresSwap ? v2.data.swapCompleted : true,
-        };
-      }
-    }
-
-    // 2. Overlay current per-route plans map (newest wins per routeKey)
-    const rawMap = window.localStorage.getItem(STORAGE_MAP_KEY);
-    if (rawMap) {
-      const parsedObj = JSON.parse(rawMap) as Record<string, unknown>;
-      if (parsedObj && typeof parsedObj === 'object') {
-        for (const [key, val] of Object.entries(parsedObj)) {
-          const parsed = savedPlanV3Schema.safeParse(val);
-          if (parsed.success) {
-            map[key] = parsed.data;
-          }
-        }
-      }
-    }
-  } catch {
-    // Ignore corrupt localStorage entries
-  }
-  return map;
-}
-
-function savePlanToMap(plan: SafeCashoutPlan): void {
-  try {
-    const map = loadPlansMap();
-    map[plan.routeKey] = plan;
-    window.localStorage.setItem(STORAGE_MAP_KEY, JSON.stringify(map));
-  } catch {
-    // Ignore storage quota errors
-  }
-}
-
 interface SafeCashoutStepperProps {
   route: RouteEvaluation;
   inputAmount: number;
+  simplePrices: MarketSnapshot['simplePrices'];
   quoteOutOfSync: boolean;
   marketStale: boolean;
 }
@@ -166,45 +68,6 @@ function generateFreshRef(): string {
   return Keypair.generate().publicKey.toBase58();
 }
 
-/**
- * Recomputes indicative bank payout from the plan's actual confirmed sell quantity,
- * preserving the exact receipt netTakeHomeLocal (including Solana network fee) when unchanged.
- */
-function computeIndicativeNetForActualSell(
-  route: RouteEvaluation,
-  actualSellAmount: number,
-  matchesReceiptEstimate: boolean,
-): number | null {
-  if (matchesReceiptEstimate && route.breakdown) {
-    return route.breakdown.netTakeHomeLocal;
-  }
-  if (!route.ticker || route.ticker.last <= 0 || !Number.isFinite(actualSellAmount) || actualSellAmount <= 0) {
-    return route.breakdown?.netTakeHomeLocal ?? null;
-  }
-  const gross = actualSellAmount * route.ticker.last;
-  const spreadPct =
-    route.ticker.bidAskSpreadPct !== null && Number.isFinite(route.ticker.bidAskSpreadPct) && route.ticker.bidAskSpreadPct > 0
-      ? route.ticker.bidAskSpreadPct
-      : 0;
-  const afterSpread = gross * (1 - spreadPct / 100 / 2);
-  const afterTaker = afterSpread * (1 - route.routeDef.takerFeeBps / 10_000);
-  const withdrawal =
-    route.routeDef.fiatWithdrawalFeeFlat + afterTaker * ((route.routeDef.fiatWithdrawalFeeBps ?? 0) / 10_000);
-  // Derive exact Solana network fee deduction embedded in the receipt breakdown
-  const receiptNetworkFee = route.breakdown
-    ? Math.max(
-        0,
-        route.breakdown.grossLocal -
-          route.breakdown.halfSpreadCostLocal -
-          route.breakdown.takerFeeLocal -
-          route.breakdown.withdrawalFeeLocal -
-          route.breakdown.netTakeHomeLocal,
-      )
-    : 0;
-  const net = Math.max(0, afterTaker - withdrawal - receiptNetworkFee);
-  return Math.round((net + Number.EPSILON) * 100) / 100;
-}
-
 function SimulatedQrPlaceholder({ label, amountText }: { label: string; amountText: string }) {
   return (
     <div
@@ -225,6 +88,7 @@ function SimulatedQrPlaceholder({ label, amountText }: { label: string; amountTe
 export function SafeCashoutStepper({
   route,
   inputAmount,
+  simplePrices,
   quoteOutOfSync,
   marketStale,
 }: SafeCashoutStepperProps) {
@@ -269,27 +133,13 @@ export function SafeCashoutStepper({
     };
   }, []);
 
-  // Restore per-route plan (including migrated v2 plans); preserve user-confirmed real swap plans across re-quotes!
+  // Restore per-(route, inputAmount) plan with isolated legacy migration (v2 < v3 < map)
   useEffect(() => {
     cancelPendingVerify();
 
-    const plansMap = loadPlansMap();
-    const candidate = plansMap[route.routeKey] ?? null;
-    let restored: SafeCashoutPlan | null = null;
-    if (
-      candidate &&
-      candidate.routeKey === route.routeKey &&
-      candidate.offRampId === route.offRampId &&
-      candidate.inputAsset === route.inputAsset &&
-      candidate.sellAsset === route.sellAsset &&
-      candidate.requiresSwap === route.requiresSwap &&
-      (candidate.requiresSwap
-        ? candidate.swapAmountConfirmedByUser &&
-          (candidate.inputAmountAtomic === inputAmountAtomic || candidate.mode === 'real')
-        : candidate.totalSellAmountAtomic === estimatedSellAtomic)
-    ) {
-      restored = candidate;
-    }
+    const plansMap = loadPlansMapFromStorage(window.localStorage);
+    const candidate = plansMap[buildPlanStorageKey(route.routeKey, inputAmountAtomic)] ?? null;
+    const restored = doesPlanMatchQuote(candidate, route, inputAmountAtomic, estimatedSellAtomic) ? candidate : null;
 
     if (restored) {
       setPlan(restored);
@@ -321,39 +171,25 @@ export function SafeCashoutStepper({
     setPlan(fresh);
   }, [route, inputAmount, inputAmountAtomic, estimatedSellAtomic, estimatedSellDecimal]);
 
-  // Persist crash-resumable state per routeKey (never overwrites other routes' saved progress!)
-  useEffect(() => {
-    if (!plan) return;
-    savePlanToMap(plan);
-  }, [plan]);
+  // Verify in render that `plan` strictly matches BOTH the current route AND exact inputAmountAtomic
+  const planMatchesRoute = doesPlanMatchQuote(plan, route, inputAmountAtomic, estimatedSellAtomic);
 
-  // BLOCKER FIX: Verify in render that `plan` belongs strictly to the current `route` (prevents 1-frame 1000x SOL/USDC decimal mismatch!)
-  const planMatchesRoute = Boolean(
-    plan &&
-      plan.routeKey === route.routeKey &&
-      plan.offRampId === route.offRampId &&
-      plan.inputAsset === route.inputAsset &&
-      plan.sellAsset === route.sellAsset &&
-      plan.requiresSwap === route.requiresSwap,
-  );
+  // Persist crash-resumable state per (routeKey, inputAmountAtomic) only when plan matches current quote
+  useEffect(() => {
+    if (!plan || !planMatchesRoute) return;
+    savePlanToStorage(window.localStorage, plan);
+  }, [plan, planMatchesRoute]);
+
   const activePlan = planMatchesRoute ? plan : null;
   const planSellMeta = activePlan ? CASHOUT_ASSETS[activePlan.sellAsset] : sellMeta;
 
-  // Enforce orderbook -2% depth safety limit against the ACTUAL confirmed sell amount (not just pre-swap estimate!)
+  // Enforce orderbook -2% depth safety limit using the EXACT SAME USD valuation helper as evaluateCashoutRoutes
   const actualSellOrderUsd = useMemo(() => {
     if (!activePlan) return 0;
-    const usdPerUnit =
-      route.ticker?.convertedLastUsd !== null &&
-      route.ticker?.convertedLastUsd !== undefined &&
-      Number.isFinite(route.ticker.convertedLastUsd) &&
-      route.ticker.convertedLastUsd > 0
-        ? route.ticker.convertedLastUsd
-        : activePlan.sellAsset === 'USDC' || activePlan.sellAsset === 'USDT'
-          ? 1
-          : null;
+    const usdPerUnit = computeSellAssetUsdPrice(simplePrices, activePlan.sellAsset, route.ticker);
     if (usdPerUnit === null) return Number.POSITIVE_INFINITY;
     return activePlan.totalSellAmount * usdPerUnit;
-  }, [activePlan, route.ticker?.convertedLastUsd]);
+  }, [activePlan, route.ticker, simplePrices]);
 
   const actualDepthExceeded = Boolean(
     activePlan &&
@@ -477,11 +313,14 @@ export function SafeCashoutStepper({
     : null;
   const totalSellDisplay = formatAtomicToDecimal(BigInt(activePlan.totalSellAmountAtomic), planSellMeta.decimals);
   const matchesReceiptEstimate = !activePlan.requiresSwap || activePlan.totalSellAmountAtomic === estimatedSellAtomic;
-  const actualIndicativeTakeHome = computeIndicativeNetForActualSell(
-    route,
-    activePlan.totalSellAmount,
-    matchesReceiptEstimate,
-  );
+  const actualIndicativeTakeHome =
+    matchesReceiptEstimate && route.breakdown
+      ? route.breakdown.netTakeHomeLocal
+      : computeIndicativeNetTakeHomeLocal({
+          route,
+          sellAmount: activePlan.totalSellAmount,
+          simplePrices,
+        });
 
   const handleModeSwitch = (nextMode: 'simulated_walkthrough' | 'real') => {
     cancelPendingVerify();

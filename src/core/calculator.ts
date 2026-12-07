@@ -133,7 +133,7 @@ function findMatchingSwapQuote(
   );
 }
 
-function getAssetUsdPrice(market: MarketSnapshot, asset: CashoutAsset): number | null {
+export function getAssetUsdPrice(market: Pick<MarketSnapshot, 'simplePrices'>, asset: CashoutAsset): number | null {
   const coinId = CASHOUT_ASSETS[asset].coingeckoId;
   const fromSimple = market.simplePrices[coinId]?.usd;
   if (typeof fromSimple === 'number' && Number.isFinite(fromSimple) && fromSimple > 0) {
@@ -143,7 +143,22 @@ function getAssetUsdPrice(market: MarketSnapshot, asset: CashoutAsset): number |
   return null;
 }
 
-function getSolInFiat(market: MarketSnapshot, fiat: FiatCode): number {
+export function computeSellAssetUsdPrice(
+  simplePrices: MarketSnapshot['simplePrices'],
+  sellAsset: CashoutAsset,
+  ticker: ExchangeTickerSnapshot | null,
+): number | null {
+  const tickerUsd =
+    ticker?.convertedLastUsd !== null &&
+    ticker?.convertedLastUsd !== undefined &&
+    Number.isFinite(ticker.convertedLastUsd) &&
+    ticker.convertedLastUsd > 0
+      ? ticker.convertedLastUsd
+      : null;
+  return tickerUsd ?? getAssetUsdPrice({ simplePrices }, sellAsset);
+}
+
+function getSolInFiat(market: Pick<MarketSnapshot, 'simplePrices'>, fiat: FiatCode): number {
   const key = fiat.toLowerCase();
   const fromSimple = market.simplePrices.solana?.[key];
   if (typeof fromSimple === 'number' && Number.isFinite(fromSimple) && fromSimple > 0) {
@@ -155,6 +170,45 @@ function getSolInFiat(market: MarketSnapshot, fiat: FiatCode): number {
     return solUsd * usdcFiat;
   }
   return 0;
+}
+
+export function computeSolanaNetworkFeeLocal(
+  simplePrices: MarketSnapshot['simplePrices'],
+  fiat: FiatCode,
+): number {
+  return ESTIMATED_SOLANA_NETWORK_FEE_SOL * getSolInFiat({ simplePrices }, fiat);
+}
+
+/**
+ * Shared pure indicative take-home calculation used by both the main calculator and Step 3
+ * when a user enters an actual post-swap received quantity. Uses the exact unrounded Solana
+ * network fee so Step 3 never drifts from `evaluateCashoutRoutes`.
+ */
+export function computeIndicativeNetTakeHomeLocal(params: {
+  route: Pick<RouteEvaluation, 'fiat' | 'routeDef' | 'ticker' | 'breakdown'>;
+  sellAmount: number;
+  simplePrices: MarketSnapshot['simplePrices'];
+}): number | null {
+  const { route, sellAmount, simplePrices } = params;
+  const ticker = route.ticker;
+  if (!ticker || !Number.isFinite(ticker.last) || ticker.last <= 0 || !Number.isFinite(sellAmount) || sellAmount <= 0) {
+    return route.breakdown?.netTakeHomeLocal ?? null;
+  }
+  const grossLocal = sellAmount * ticker.last;
+  const safeSpreadPct =
+    ticker.bidAskSpreadPct !== null && Number.isFinite(ticker.bidAskSpreadPct) && ticker.bidAskSpreadPct > 0
+      ? ticker.bidAskSpreadPct
+      : 0;
+  const halfSpreadCostLocal = grossLocal * (safeSpreadPct / 100 / 2);
+  const afterSpreadLocal = grossLocal - halfSpreadCostLocal;
+  const takerFeeLocal = afterSpreadLocal * (route.routeDef.takerFeeBps / 10_000);
+  const afterTakerLocal = afterSpreadLocal - takerFeeLocal;
+  const withdrawalFeeLocal =
+    route.routeDef.fiatWithdrawalFeeFlat +
+    afterTakerLocal * ((route.routeDef.fiatWithdrawalFeeBps ?? 0) / 10_000);
+  const networkFeeLocal = computeSolanaNetworkFeeLocal(simplePrices, route.fiat);
+  const netTakeHomeLocal = Math.max(0, afterTakerLocal - withdrawalFeeLocal - networkFeeLocal);
+  return roundMoney(netTakeHomeLocal, 2);
 }
 
 function computeMarketStale(market: MarketSnapshot, evaluatedAtIso: string): boolean {
@@ -180,8 +234,7 @@ export function evaluateCashoutRoutes(params: EvaluateCashoutParams): QuoteRecei
 
   const corridorRoutes = getOffRampsForFiat(fiat);
   const nowDate = evaluatedAt.slice(0, 10);
-  const solInFiat = getSolInFiat(market, fiat);
-  const networkFeeLocal = ESTIMATED_SOLANA_NETWORK_FEE_SOL * solInFiat;
+  const networkFeeLocal = computeSolanaNetworkFeeLocal(market.simplePrices, fiat);
   const marketStale = computeMarketStale(market, evaluatedAt);
 
   const evaluations: RouteEvaluation[] = [];
@@ -271,14 +324,7 @@ export function evaluateCashoutRoutes(params: EvaluateCashoutParams): QuoteRecei
       }
     }
 
-    const tickerUsd =
-      ticker?.convertedLastUsd !== null &&
-      ticker?.convertedLastUsd !== undefined &&
-      Number.isFinite(ticker.convertedLastUsd) &&
-      ticker.convertedLastUsd > 0
-        ? ticker.convertedLastUsd
-        : null;
-    const sellAssetUsd = tickerUsd ?? getAssetUsdPrice(market, route.sellAsset);
+    const sellAssetUsd = computeSellAssetUsdPrice(market.simplePrices, route.sellAsset, ticker);
     const orderSizeUsd = sellAssetUsd !== null ? sellAmount * sellAssetUsd : Number.NaN;
 
     if (ticker && !reasons.includes('STALE_OR_ANOMALY_TICKER') && !reasons.includes('SWAP_UNAVAILABLE')) {
