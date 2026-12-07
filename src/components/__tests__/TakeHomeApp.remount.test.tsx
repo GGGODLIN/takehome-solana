@@ -844,4 +844,60 @@ describe('TakeHomeApp + SafeCashoutStepper route-switch remount & tombstone regr
     expect(container.querySelectorAll('a[href^="solana:"]').length).toBe(0);
     expect(container.textContent).toContain('Fact-only AMBIGUOUS lock after draft quota eviction.');
   });
+
+  it('prevents Open Wallet click (defaultPrevented === true) when AMBIGUOUS fact lands mid-lookup with no Flow A draft on disk', async () => {
+    const receipt = buildFixtureReceipt();
+    const okxRoute = receipt.rankedRoutes.find((r) => r.exchangeId === 'okex')!;
+
+    const step2FlowA = createSafeCashoutPlan({
+      planId: 'plan-r18-midlookup-amb',
+      mode: 'real',
+      route: okxRoute,
+      inputAmount: 500,
+      swapAmountConfirmedByUser: true,
+      totalSellAmount: 500,
+      depositAddress: DEPOSIT_ADDR,
+      probeReference: PROBE_REF_A,
+      remainderReference: REM_REF_A,
+      nowIso: '2026-12-07T11:50:00.000Z',
+    });
+    savePlanToStorage(window.localStorage, step2FlowA);
+
+    await act(async () => {
+      root.render(React.createElement(TakeHomeApp, { initialReceipt: receipt }));
+    });
+    const walletLink = container.querySelector('a[href^="solana:"]') as HTMLAnchorElement;
+    expect(walletLink).not.toBeNull();
+
+    // Evict Flow A's draft from disk, then inject `takehome_fact_ambiguous_v1:<refA>` mid-lookup (right as legacy slot candidates finish reading)
+    window.localStorage.clear();
+    const origGetItem = Storage.prototype.getItem;
+    let injectedMidLookup = false;
+    const getSpy = vi.spyOn(Storage.prototype, 'getItem').mockImplementation(function (this: Storage, k: string) {
+      if (!injectedMidLookup && k.startsWith('takehome_plan_v5:')) {
+        injectedMidLookup = true;
+        Storage.prototype.setItem.call(
+          this,
+          `takehome_fact_ambiguous_v1:${PROBE_REF_A}`,
+          JSON.stringify({
+            checkedAt: '2026-12-07T11:51:00.000Z',
+            detail: 'Mid-lookup AMBIGUOUS blocked Open Wallet click.',
+          }),
+        );
+      }
+      return origGetItem.call(this, k);
+    });
+
+    try {
+      const clickEv = new MouseEvent('click', { bubbles: true, cancelable: true });
+      await act(async () => {
+        walletLink.dispatchEvent(clickEv);
+      });
+      expect(clickEv.defaultPrevented).toBe(true);
+      expect(container.querySelectorAll('a[href^="solana:"]').length).toBe(0);
+      expect(container.textContent).toContain('Mid-lookup AMBIGUOUS blocked Open Wallet click.');
+    } finally {
+      getSpy.mockRestore();
+    }
+  });
 });
