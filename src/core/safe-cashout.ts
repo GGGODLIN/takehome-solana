@@ -278,6 +278,7 @@ export function updateDepositAddressAndResetProbe(
   newProbeReference: string,
   newRemainderReference: string,
   nowIso: string,
+  newPlanId?: string,
 ): SafeCashoutPlan {
   const trimmed = nextDepositAddress.trim();
   if (trimmed === plan.depositAddress) {
@@ -288,6 +289,7 @@ export function updateDepositAddressAndResetProbe(
   }
   return {
     ...plan,
+    planId: newPlanId ?? plan.planId,
     depositAddress: trimmed,
     probeReference: newProbeReference,
     remainderReference: newRemainderReference,

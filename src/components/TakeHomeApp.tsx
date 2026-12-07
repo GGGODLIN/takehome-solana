@@ -21,6 +21,7 @@ import {
   isValidSolanaAddress,
   MAX_LIVE_SNAPSHOT_AGE_MS,
   type CashoutAsset,
+  type CompletedFlowsMap,
   type FiatCode,
   type QuoteReceipt,
   type RouteEvaluation,
@@ -116,8 +117,9 @@ export function TakeHomeApp({ initialReceipt }: TakeHomeAppProps) {
 
   const quoteReqIdRef = useRef(0);
   const quoteAbortRef = useRef<AbortController | null>(null);
-  // Page-level plan memory survives SafeCashoutStepper route-switch remounts even when localStorage writes fail
+  // Page-level plan + completed-flow tombstone memory survives SafeCashoutStepper route-switch remounts even under QuotaExceededError
   const sessionPlansRef = useRef<Record<string, SafeCashoutPlan>>({});
+  const sessionCompletedFlowsRef = useRef<CompletedFlowsMap>({});
 
   // Optional privacy-preserving read-only wallet lookup (POST only)
   const [showWalletLookup, setShowWalletLookup] = useState(false);
@@ -932,6 +934,7 @@ export function TakeHomeApp({ initialReceipt }: TakeHomeAppProps) {
             quoteOutOfSync={!isQuoteInSync}
             marketStale={liveSnapshotStale}
             sessionPlansRef={sessionPlansRef}
+            sessionCompletedFlowsRef={sessionCompletedFlowsRef}
           />
         )}
 

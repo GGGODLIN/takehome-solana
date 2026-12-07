@@ -3,6 +3,7 @@ import type { RouteEvaluation, SafeCashoutPlan } from './types';
 
 export const STORAGE_MAP_KEY = 'takehome_safe_cashout_plans_v4';
 export const LEGACY_V3_MAP_KEY = 'takehome_safe_cashout_plans_v3';
+export const COMPLETED_FLOWS_STORAGE_KEY = 'takehome_completed_cashout_flows_v1';
 /**
  * Legacy single-plan keys in STRICT oldest -> newest priority order so newer v3 records
  * ALWAYS win over older v2 records when both exist for the same route and amount.
@@ -11,6 +12,8 @@ export const LEGACY_STORAGE_KEYS_ASC = [
   'takehome_safe_cashout_plan_v2',
   'takehome_safe_cashout_plan_v3',
 ] as const;
+
+export type CompletedFlowsMap = Record<string, string>;
 
 export interface StorageLike {
   getItem(key: string): string | null;
@@ -140,10 +143,148 @@ export function selectPreferredPlan(
   return preferred;
 }
 
-function mergeIntoPlanMap(map: Record<string, SafeCashoutPlan>, incoming: SafeCashoutPlan): void {
-  const key = buildPlanStorageKey(incoming.routeKey, incoming.inputAmountAtomic);
-  const existing = map[key] ?? null;
-  map[key] = selectPreferredPlan(incoming, existing) ?? incoming;
+/**
+ * Records a completed flow's immutable identifiers (`planId` and `probeReference`) into the
+ * monotonic tombstone map so a completed payment flow can NEVER resurrect as unlocked across
+ * 3-tier merges (v2/v3/v4) or stale browser tabs.
+ */
+export function recordCompletedFlow(
+  tombstones: CompletedFlowsMap,
+  plan: Pick<SafeCashoutPlan, 'planId' | 'probeReference' | 'remainderCompletedAt'>,
+): void {
+  if (plan.remainderCompletedAt === null) return;
+  if (!tombstones[plan.planId]) {
+    tombstones[plan.planId] = plan.remainderCompletedAt;
+  }
+  if (!tombstones[plan.probeReference]) {
+    tombstones[plan.probeReference] = plan.remainderCompletedAt;
+  }
+}
+
+/**
+ * Enforces flow-level completion monotonicity: if either `planId` or `probeReference` has ever
+ * been marked completed in any storage tier or in-memory session tombstone, stamps the plan
+ * completed so `isRemainderUnlocked` is strictly `false`.
+ */
+export function applyCompletedTombstone(
+  plan: SafeCashoutPlan | null,
+  tombstones: CompletedFlowsMap,
+): SafeCashoutPlan | null {
+  if (!plan) return null;
+  if (plan.remainderCompletedAt !== null) return plan;
+  const completedAt = tombstones[plan.planId] ?? tombstones[plan.probeReference] ?? null;
+  if (!completedAt) return plan;
+
+  const completedMs = Date.parse(completedAt);
+  const updatedMs = Date.parse(plan.updatedAt);
+  const nextUpdatedAt =
+    Number.isFinite(completedMs) && (!Number.isFinite(updatedMs) || completedMs > updatedMs)
+      ? completedAt
+      : plan.updatedAt;
+
+  return {
+    ...plan,
+    probeStatus: 'CREDIT_USER_ATTESTED',
+    creditAttestedAt: plan.creditAttestedAt ?? completedAt,
+    remainderCompletedAt: completedAt,
+    updatedAt: nextUpdatedAt,
+  };
+}
+
+/**
+ * Collects completed flow tombstones across the dedicated append-only tombstone key AND all
+ * storage tiers (v2, v3 single, v3 map, v4 map), each inside an isolated try/catch.
+ */
+export function loadCompletedFlowsFromStorage(storage: StorageLike | null): CompletedFlowsMap {
+  const tombstones: CompletedFlowsMap = {};
+  if (!storage) return tombstones;
+
+  // 1. Dedicated append-only tombstone store
+  try {
+    const raw = storage.getItem(COMPLETED_FLOWS_STORAGE_KEY);
+    if (raw) {
+      const parsed: unknown = JSON.parse(raw);
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        for (const [flowKey, ts] of Object.entries(parsed as Record<string, unknown>)) {
+          if (flowKey.length > 0 && typeof ts === 'string' && ts.length > 0) {
+            tombstones[flowKey] = ts;
+          }
+        }
+      }
+    }
+  } catch {
+    // Isolate corrupt tombstone JSON
+  }
+
+  // 2. Scan legacy single keys (v2 & v3)
+  for (const legacyKey of LEGACY_STORAGE_KEYS_ASC) {
+    try {
+      const raw = storage.getItem(legacyKey);
+      if (!raw) continue;
+      const json: unknown = JSON.parse(raw);
+      const v3 = savedPlanV3Schema.safeParse(json);
+      if (v3.success) {
+        recordCompletedFlow(tombstones, v3.data);
+        continue;
+      }
+      const v2 = savedPlanV2Schema.safeParse(json);
+      if (v2.success) {
+        recordCompletedFlow(tombstones, v2.data);
+      }
+    } catch {
+      // Isolate corrupt legacy key
+    }
+  }
+
+  // 3. Scan legacy v3 map and authoritative v4 map
+  for (const mapKey of [LEGACY_V3_MAP_KEY, STORAGE_MAP_KEY]) {
+    try {
+      const raw = storage.getItem(mapKey);
+      if (!raw) continue;
+      const parsedObj: unknown = JSON.parse(raw);
+      if (parsedObj && typeof parsedObj === 'object' && !Array.isArray(parsedObj)) {
+        for (const val of Object.values(parsedObj as Record<string, unknown>)) {
+          const parsed = savedPlanV3Schema.safeParse(val);
+          if (parsed.success) {
+            recordCompletedFlow(tombstones, parsed.data);
+          }
+        }
+      }
+    } catch {
+      // Isolate corrupt map JSON
+    }
+  }
+
+  return tombstones;
+}
+
+function persistCompletedFlowsToStorage(storage: StorageLike | null, incoming: CompletedFlowsMap): void {
+  if (!storage) return;
+  const merged = loadCompletedFlowsFromStorage(storage);
+  let changed = false;
+  for (const [flowKey, ts] of Object.entries(incoming)) {
+    if (flowKey.length > 0 && ts.length > 0 && !merged[flowKey]) {
+      merged[flowKey] = ts;
+      changed = true;
+    }
+  }
+  if (!changed && Object.keys(merged).length === 0) return;
+  try {
+    storage.setItem(COMPLETED_FLOWS_STORAGE_KEY, JSON.stringify(merged));
+  } catch {
+    // Ignore storage quota / security errors
+  }
+}
+
+function mergeIntoPlanMap(
+  map: Record<string, SafeCashoutPlan>,
+  incoming: SafeCashoutPlan,
+  tombstones: CompletedFlowsMap,
+): void {
+  const stampedIncoming = applyCompletedTombstone(incoming, tombstones) ?? incoming;
+  const key = buildPlanStorageKey(stampedIncoming.routeKey, stampedIncoming.inputAmountAtomic);
+  const existing = applyCompletedTombstone(map[key] ?? null, tombstones);
+  map[key] = selectPreferredPlan(stampedIncoming, existing) ?? stampedIncoming;
 }
 
 /**
@@ -160,11 +301,19 @@ function isSuspiciousLegacyV3Swap(entry: SafeCashoutPlan): boolean {
 /**
  * Loads all active payable plans with independent per-key try/catch isolation so one corrupt legacy entry
  * or unavailable storage can NEVER crash the UI or wipe out other routes.
- * Every tier merges via `selectPreferredPlan` so a completed or newer record written by an older open v3
- * tab is NEVER overwritten by an older unlocked v4 copy.
+ * Collects completed flow tombstones across ALL tiers first so a completed flow can NEVER resurrect as
+ * unlocked even when an intermediate tier holds a newer different flow (e.g. v3 single A completed,
+ * v3 map B walkthrough, v4 A unlocked).
  */
-export function loadPlansMapFromStorage(storage: StorageLike | null): Record<string, SafeCashoutPlan> {
+export function loadPlansMapFromStorage(
+  storage: StorageLike | null,
+  extraCompletedFlows?: CompletedFlowsMap,
+): Record<string, SafeCashoutPlan> {
   if (!storage) return {};
+  const tombstones: CompletedFlowsMap = {
+    ...loadCompletedFlowsFromStorage(storage),
+    ...(extraCompletedFlows ?? {}),
+  };
   const map: Record<string, SafeCashoutPlan> = {};
 
   // 1. Migrate legacy single-plan keys in ascending version order (v2 first, then v3)
@@ -176,7 +325,7 @@ export function loadPlansMapFromStorage(storage: StorageLike | null): Record<str
       const v3 = savedPlanV3Schema.safeParse(legacyJson);
       if (v3.success) {
         if (!isSuspiciousLegacyV3Swap(v3.data)) {
-          mergeIntoPlanMap(map, v3.data);
+          mergeIntoPlanMap(map, v3.data, tombstones);
         }
         continue;
       }
@@ -188,7 +337,7 @@ export function loadPlansMapFromStorage(storage: StorageLike | null): Record<str
           inputAmountAtomic: v2.data.totalSellAmountAtomic,
           swapAmountConfirmedByUser: true,
         };
-        mergeIntoPlanMap(map, migrated);
+        mergeIntoPlanMap(map, migrated, tombstones);
       }
     } catch {
       // Isolate corrupt legacy entry so valid keys are still loaded
@@ -204,7 +353,7 @@ export function loadPlansMapFromStorage(storage: StorageLike | null): Record<str
         for (const val of Object.values(parsedObj as Record<string, unknown>)) {
           const parsed = savedPlanV3Schema.safeParse(val);
           if (parsed.success && !isSuspiciousLegacyV3Swap(parsed.data)) {
-            mergeIntoPlanMap(map, parsed.data);
+            mergeIntoPlanMap(map, parsed.data, tombstones);
           }
         }
       }
@@ -213,7 +362,7 @@ export function loadPlansMapFromStorage(storage: StorageLike | null): Record<str
     // Isolate corrupt legacy v3 map JSON
   }
 
-  // 3. Merge current authoritative v4 plans map (completed / newer records always win across v3/v4!)
+  // 3. Merge current authoritative v4 plans map (tombstones prevent any completed flow from regressing!)
   try {
     const rawMap = storage.getItem(STORAGE_MAP_KEY);
     if (rawMap) {
@@ -222,7 +371,7 @@ export function loadPlansMapFromStorage(storage: StorageLike | null): Record<str
         for (const val of Object.values(parsedObj as Record<string, unknown>)) {
           const parsed = savedPlanV3Schema.safeParse(val);
           if (parsed.success) {
-            mergeIntoPlanMap(map, parsed.data);
+            mergeIntoPlanMap(map, parsed.data, tombstones);
           }
         }
       }
@@ -296,10 +445,28 @@ export function loadLegacySwapPlanForRoute(
 
 /**
  * Persists `plan` into the v4 map ONLY (never cloning untouched v3 routes as stale copies into v4!),
- * while preserving existing valid v4 entries and never regressing an already-completed v4 entry.
+ * while recording completed flows into an append-only tombstone key and enforcing flow-level
+ * completion monotonicity so a stale tab can NEVER resurrect an already-completed flow.
+ * Returns the effective plan (stamped completed if a tombstone matched).
  */
-export function savePlanToStorage(storage: StorageLike | null, plan: SafeCashoutPlan): void {
-  if (!storage) return;
+export function savePlanToStorage(
+  storage: StorageLike | null,
+  plan: SafeCashoutPlan,
+  extraCompletedFlows?: CompletedFlowsMap,
+): SafeCashoutPlan {
+  const tombstones: CompletedFlowsMap = {
+    ...loadCompletedFlowsFromStorage(storage),
+    ...(extraCompletedFlows ?? {}),
+  };
+  const effectivePlan = applyCompletedTombstone(plan, tombstones) ?? plan;
+  recordCompletedFlow(tombstones, effectivePlan);
+
+  if (!storage) return effectivePlan;
+
+  if (effectivePlan.remainderCompletedAt !== null) {
+    persistCompletedFlowsToStorage(storage, tombstones);
+  }
+
   const v4Map: Record<string, SafeCashoutPlan> = {};
   try {
     const rawV4 = storage.getItem(STORAGE_MAP_KEY);
@@ -309,7 +476,7 @@ export function savePlanToStorage(storage: StorageLike | null, plan: SafeCashout
         for (const val of Object.values(parsedObj as Record<string, unknown>)) {
           const parsed = savedPlanV3Schema.safeParse(val);
           if (parsed.success) {
-            mergeIntoPlanMap(v4Map, parsed.data);
+            mergeIntoPlanMap(v4Map, parsed.data, tombstones);
           }
         }
       }
@@ -318,10 +485,12 @@ export function savePlanToStorage(storage: StorageLike | null, plan: SafeCashout
     // Isolate corrupt existing v4 JSON
   }
 
-  mergeIntoPlanMap(v4Map, plan);
+  mergeIntoPlanMap(v4Map, effectivePlan, tombstones);
   try {
     storage.setItem(STORAGE_MAP_KEY, JSON.stringify(v4Map));
   } catch {
     // Ignore storage quota / security errors
   }
+
+  return effectivePlan;
 }

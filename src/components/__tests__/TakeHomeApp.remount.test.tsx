@@ -8,6 +8,9 @@ import {
   buildPlanStorageKey,
   createSafeCashoutPlan,
   evaluateCashoutRoutes,
+  LEGACY_V3_MAP_KEY,
+  markRemainderCompleted,
+  savePlanToStorage,
   STORAGE_MAP_KEY,
   type ExchangeTickerSnapshot,
   type MarketSnapshot,
@@ -21,12 +24,14 @@ vi.mock('qrcode', () => ({
   },
 }));
 
+const FIXED_NOW_ISO = '2026-12-07T12:00:00.000Z';
 const DEPOSIT_ADDR = '9xQeWvG816bUx9EPjHmaT23yvVM2ZWbrrpZb9PusVFin';
-const PROBE_REF = '7xKXtg2CW87d97TXJSDpbD5jBkheTqA83TZRuJosgAsU';
-const REM_REF = '4Nd1mBQtrMJVYVfKf2PJy9NZUZdTAsp7D4xWLs4gDB4T';
+const PROBE_REF_A = '7xKXtg2CW87d97TXJSDpbD5jBkheTqA83TZRuJosgAsU';
+const REM_REF_A = '4Nd1mBQtrMJVYVfKf2PJy9NZUZdTAsp7D4xWLs4gDB4T';
+const PROBE_REF_B = '5oNDL3swdJJF1g9DzJiZ4ynHXgszjAEpUkxVYejchzrY';
+const REM_REF_B = '2q7pyhUdiLP3p4G3M6x7U1rY8yQ9a3K2nX4m7W8v5Z1b';
 
 function buildFixtureReceipt(): QuoteReceipt {
-  const nowIso = new Date().toISOString();
   const makeTicker = (overrides: Partial<ExchangeTickerSnapshot>): ExchangeTickerSnapshot => ({
     exchangeId: 'okex',
     exchangeName: 'OKX',
@@ -40,7 +45,7 @@ function buildFixtureReceipt(): QuoteReceipt {
     volumeUsd: 5_000_000,
     isStale: false,
     isAnomaly: false,
-    timestamp: nowIso,
+    timestamp: FIXED_NOW_ISO,
     tradeUrl: 'https://www.okx.com',
     ...overrides,
   });
@@ -48,8 +53,8 @@ function buildFixtureReceipt(): QuoteReceipt {
   const market: MarketSnapshot = {
     schemaVersion: '1.0.0',
     sourceTier: 'pro',
-    fetchedAt: nowIso,
-    expiresAt: new Date(Date.now() + 5 * 60 * 1000).toISOString(),
+    fetchedAt: FIXED_NOW_ISO,
+    expiresAt: '2026-12-07T12:05:00.000Z',
     cacheAgeMs: 0,
     simplePrices: {
       'usd-coin': { usd: 1.0, eur: 0.925 },
@@ -69,7 +74,7 @@ function buildFixtureReceipt(): QuoteReceipt {
     inputAmount: 500,
     userRegion: 'EEA',
     market,
-    nowIso,
+    nowIso: FIXED_NOW_ISO,
   });
 }
 
@@ -91,11 +96,21 @@ function findRouteRow(container: HTMLElement, exchangeName: string): HTMLTableRo
   return match;
 }
 
-describe('TakeHomeApp + SafeCashoutStepper route-switch remount regressions', () => {
+function getStepperSection(container: HTMLElement): HTMLElement {
+  const section = container.querySelector<HTMLElement>('#safe-cashout-stepper');
+  if (!section) {
+    throw new Error('SafeCashoutStepper section not found.');
+  }
+  return section;
+}
+
+describe('TakeHomeApp + SafeCashoutStepper route-switch remount & tombstone regressions', () => {
   let container: HTMLDivElement;
   let root: Root;
 
   beforeEach(() => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date(FIXED_NOW_ISO));
     (globalThis as unknown as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
     window.localStorage.clear();
     container = document.createElement('div');
@@ -109,9 +124,10 @@ describe('TakeHomeApp + SafeCashoutStepper route-switch remount regressions', ()
     });
     container.remove();
     vi.restoreAllMocks();
+    vi.useRealTimers();
   });
 
-  it('keeps a newly started Real Solana Pay plan across route-switch remounts after completing Judge Walkthrough', async () => {
+  it('keeps a newly started Real Solana Pay plan (exact URI & reference) across route-switch remounts after completing Judge Walkthrough', async () => {
     const receipt = buildFixtureReceipt();
 
     await act(async () => {
@@ -130,6 +146,9 @@ describe('TakeHomeApp + SafeCashoutStepper route-switch remount regressions', ()
     });
     expect(container.textContent).toContain('Cashout Checklist Complete');
 
+    // Advance clock by 2 seconds so the fresh real plan has a strictly newer timestamp
+    vi.setSystemTime(new Date('2026-12-07T12:00:02.000Z'));
+
     // 2. Explicitly start a brand-new Real Solana Pay plan on OKX and lock deposit address
     await act(async () => {
       findButtonByText(container, 'Real Solana Pay').click();
@@ -145,28 +164,38 @@ describe('TakeHomeApp + SafeCashoutStepper route-switch remount regressions', ()
       findButtonByText(container, 'Lock Deposit Address').click();
     });
 
-    // Verify real Solana Pay test deposit link is rendered
-    const probeLinkBefore = container.querySelector<HTMLAnchorElement>('a[href^="solana:"]');
-    expect(probeLinkBefore?.getAttribute('href')).toContain(`solana:${DEPOSIT_ADDR}`);
+    // Capture the mounted OKX stepper DOM node and exact full Solana Pay URI (including reference)
+    const okxSectionBefore = getStepperSection(container);
+    expect(okxSectionBefore.textContent).toContain('3-Step Protected Transfer to OKX');
+    const probeHrefBefore = container.querySelector<HTMLAnchorElement>('a[href^="solana:"]')?.getAttribute('href');
+    expect(probeHrefBefore).toBeTruthy();
+    expect(probeHrefBefore).toContain(`solana:${DEPOSIT_ADDR}`);
+    expect(probeHrefBefore).toContain('reference=');
 
-    // 3. Switch to Kraken (unmounts OKX Stepper) and switch back to OKX (remounts OKX Stepper)
+    // 3. Switch to Kraken — assert Kraken stepper actually mounted AND prior OKX DOM node detached
     await act(async () => {
       findRouteRow(container, 'Kraken').click();
     });
+    expect(container.contains(okxSectionBefore)).toBe(false);
+    const krakenSection = getStepperSection(container);
+    expect(krakenSection.textContent).toContain('3-Step Protected Transfer to Kraken');
+    expect(krakenSection.textContent).not.toContain('3-Step Protected Transfer to OKX');
+
+    // 4. Switch back to OKX — assert Kraken detached and exact same Real Solana Pay plan & URI survived
     await act(async () => {
       findRouteRow(container, 'OKX').click();
     });
-
-    // Real plan MUST remain active with its locked deposit link (MUST NOT revert to completed walkthrough!)
-    expect(container.textContent).not.toContain('Cashout Checklist Complete');
-    const probeLinkAfter = container.querySelector<HTMLAnchorElement>('a[href^="solana:"]');
-    expect(probeLinkAfter?.getAttribute('href')).toContain(`solana:${DEPOSIT_ADDR}`);
+    expect(container.contains(krakenSection)).toBe(false);
+    const okxSectionAfter = getStepperSection(container);
+    expect(okxSectionAfter.textContent).toContain('3-Step Protected Transfer to OKX');
+    expect(okxSectionAfter.textContent).not.toContain('Cashout Checklist Complete');
+    const probeHrefAfter = container.querySelector<HTMLAnchorElement>('a[href^="solana:"]')?.getAttribute('href');
+    expect(probeHrefAfter).toBe(probeHrefBefore);
   });
 
   it('preserves completed state across route-switch remounts even when localStorage.setItem throws QuotaExceededError', async () => {
     const receipt = buildFixtureReceipt();
     const okxRoute = receipt.rankedRoutes.find((r) => r.exchangeId === 'okex')!;
-    const nowIso = new Date().toISOString();
 
     // Seed an unlocked real OKX plan on disk before write quota fails
     const unlockedOkx = attestExchangeCreditReceived(
@@ -179,19 +208,19 @@ describe('TakeHomeApp + SafeCashoutStepper route-switch remount regressions', ()
           swapAmountConfirmedByUser: true,
           totalSellAmount: 500,
           depositAddress: DEPOSIT_ADDR,
-          probeReference: PROBE_REF,
-          remainderReference: REM_REF,
-          nowIso,
+          probeReference: PROBE_REF_A,
+          remainderReference: REM_REF_A,
+          nowIso: FIXED_NOW_ISO,
         }),
         {
           status: 'ONCHAIN_VERIFIED_AWAITING_CREDIT',
           signature: 'Sig111111111111111111111111111111111111111111111111111111111111111111111111111111111111',
           slot: 310_000_001,
           detail: 'verified',
-          checkedAt: nowIso,
+          checkedAt: FIXED_NOW_ISO,
         },
       ),
-      nowIso,
+      FIXED_NOW_ISO,
     );
     window.localStorage.setItem(
       STORAGE_MAP_KEY,
@@ -212,23 +241,163 @@ describe('TakeHomeApp + SafeCashoutStepper route-switch remount regressions', ()
     // Initially unlocked -> remainder Solana Pay link present
     expect(container.querySelector('a[href^="solana:"]')).not.toBeNull();
 
-    // Mark withdrawal completed (fails to write to localStorage, saved in page-level sessionPlansRef)
+    // Mark withdrawal completed (fails to write to localStorage, saved in page-level refs)
     await act(async () => {
       findButtonByText(container, 'Mark Bank Withdrawal Initiated').click();
     });
-    expect(container.textContent).toContain('Cashout Checklist Complete');
+    const okxSectionBefore = getStepperSection(container);
+    expect(okxSectionBefore.textContent).toContain('Cashout Checklist Complete');
     expect(container.querySelector('a[href^="solana:"]')).toBeNull();
 
-    // Switch to Kraken (unmounts OKX Stepper) and switch back to OKX (remounts OKX Stepper)
+    // Switch to Kraken — assert OKX unmounted & Kraken mounted
     await act(async () => {
       findRouteRow(container, 'Kraken').click();
     });
+    expect(container.contains(okxSectionBefore)).toBe(false);
+    const krakenSection = getStepperSection(container);
+    expect(krakenSection.textContent).toContain('3-Step Protected Transfer to Kraken');
+
+    // Switch back to OKX — assert Kraken unmounted & completed state survived with ZERO payment links
     await act(async () => {
       findRouteRow(container, 'OKX').click();
     });
-
-    // Completed state MUST survive remount via TakeHomeApp's sessionPlansRef, with ZERO remainder payment links!
-    expect(container.textContent).toContain('Cashout Checklist Complete');
+    expect(container.contains(krakenSection)).toBe(false);
+    const okxSectionAfter = getStepperSection(container);
+    expect(okxSectionAfter.textContent).toContain('3-Step Protected Transfer to OKX');
+    expect(okxSectionAfter.textContent).toContain('Cashout Checklist Complete');
     expect(container.querySelector('a[href^="solana:"]')).toBeNull();
+  });
+
+  it('never resurrects Send Remainder across a 3-tier storage merge (v3 single completed A, v3 map B, v4 unlocked A)', async () => {
+    const receipt = buildFixtureReceipt();
+    const okxRoute = receipt.rankedRoutes.find((r) => r.exchangeId === 'okex')!;
+    const storageKey = buildPlanStorageKey(okxRoute.routeKey, '500000000');
+
+    const flowAUnlocked = attestExchangeCreditReceived(
+      applyOnChainProbeResult(
+        createSafeCashoutPlan({
+          planId: 'plan-flow-a-real',
+          mode: 'real',
+          route: okxRoute,
+          inputAmount: 500,
+          swapAmountConfirmedByUser: true,
+          totalSellAmount: 500,
+          depositAddress: DEPOSIT_ADDR,
+          probeReference: PROBE_REF_A,
+          remainderReference: REM_REF_A,
+          nowIso: '2026-12-07T11:50:00.000Z',
+        }),
+        {
+          status: 'ONCHAIN_VERIFIED_AWAITING_CREDIT',
+          signature: 'SigA11111111111111111111111111111111111111111111111111111111111111111111111111111111111',
+          slot: 310_000_010,
+          detail: 'verified',
+          checkedAt: '2026-12-07T11:51:00.000Z',
+        },
+      ),
+      '2026-12-07T11:52:00.000Z',
+    );
+    const flowACompleted = markRemainderCompleted(flowAUnlocked, null, '2026-12-07T11:53:00.000Z');
+    const flowBWalkthrough = createSafeCashoutPlan({
+      planId: 'plan-flow-b-sim',
+      mode: 'simulated_walkthrough',
+      route: okxRoute,
+      inputAmount: 500,
+      swapAmountConfirmedByUser: true,
+      totalSellAmount: 500,
+      depositAddress: DEPOSIT_ADDR,
+      probeReference: PROBE_REF_B,
+      remainderReference: REM_REF_B,
+      nowIso: '2026-12-07T11:55:00.000Z',
+    });
+    const flowAStaleUnlockedV4 = {
+      ...flowAUnlocked,
+      updatedAt: '2026-12-07T11:58:00.000Z',
+    };
+
+    window.localStorage.setItem('takehome_safe_cashout_plan_v3', JSON.stringify(flowACompleted));
+    window.localStorage.setItem(LEGACY_V3_MAP_KEY, JSON.stringify({ [storageKey]: flowBWalkthrough }));
+    window.localStorage.setItem(STORAGE_MAP_KEY, JSON.stringify({ [storageKey]: flowAStaleUnlockedV4 }));
+
+    await act(async () => {
+      root.render(React.createElement(TakeHomeApp, { initialReceipt: receipt }));
+    });
+
+    const okxSection = getStepperSection(container);
+    expect(okxSection.textContent).toContain('Cashout Checklist Complete');
+    expect(okxSection.textContent).toContain('Payment controls stay hidden across page reloads');
+    expect(container.querySelectorAll('a[href^="solana:"]').length).toBe(0);
+    expect(Array.from(container.querySelectorAll('a')).some((a) => a.textContent?.includes('Send Remainder'))).toBe(
+      false,
+    );
+  });
+
+  it('prevents a stale second tab from re-unlocking an already completed real flow after Tab 1 switched to Walkthrough', async () => {
+    const receipt = buildFixtureReceipt();
+    const okxRoute = receipt.rankedRoutes.find((r) => r.exchangeId === 'okex')!;
+
+    // Tab 2 mounts with flow A at ONCHAIN_VERIFIED_AWAITING_CREDIT
+    const flowAAwaitingCredit = applyOnChainProbeResult(
+      createSafeCashoutPlan({
+        planId: 'plan-flow-a-crosstab',
+        mode: 'real',
+        route: okxRoute,
+        inputAmount: 500,
+        swapAmountConfirmedByUser: true,
+        totalSellAmount: 500,
+        depositAddress: DEPOSIT_ADDR,
+        probeReference: PROBE_REF_A,
+        remainderReference: REM_REF_A,
+        nowIso: '2026-12-07T11:50:00.000Z',
+      }),
+      {
+        status: 'ONCHAIN_VERIFIED_AWAITING_CREDIT',
+        signature: 'SigA22222222222222222222222222222222222222222222222222222222222222222222222222222222222',
+        slot: 310_000_020,
+        detail: 'verified',
+        checkedAt: '2026-12-07T11:51:00.000Z',
+      },
+    );
+    savePlanToStorage(window.localStorage, flowAAwaitingCredit);
+
+    await act(async () => {
+      root.render(React.createElement(TakeHomeApp, { initialReceipt: receipt }));
+    });
+
+    // Meanwhile, Tab 1 completes flow A and then switches to a fresh Walkthrough flow B on disk
+    const flowACompleted = markRemainderCompleted(
+      attestExchangeCreditReceived(flowAAwaitingCredit, '2026-12-07T11:52:00.000Z'),
+      null,
+      '2026-12-07T11:53:00.000Z',
+    );
+    savePlanToStorage(window.localStorage, flowACompleted);
+    const flowBWalkthrough = createSafeCashoutPlan({
+      planId: 'plan-flow-b-crosstab',
+      mode: 'simulated_walkthrough',
+      route: okxRoute,
+      inputAmount: 500,
+      swapAmountConfirmedByUser: true,
+      totalSellAmount: 500,
+      depositAddress: DEPOSIT_ADDR,
+      probeReference: PROBE_REF_B,
+      remainderReference: REM_REF_B,
+      nowIso: '2026-12-07T11:55:00.000Z',
+    });
+    savePlanToStorage(window.localStorage, flowBWalkthrough);
+
+    // Now stale Tab 2 clicks "Credited in OKX" at a strictly newer timestamp!
+    vi.setSystemTime(new Date('2026-12-07T12:00:10.000Z'));
+    await act(async () => {
+      findButtonByText(container, 'Credited in OKX').click();
+    });
+
+    // Stale Tab 2 MUST immediately reconcile to completed with ZERO Send Remainder links!
+    const okxSection = getStepperSection(container);
+    expect(okxSection.textContent).toContain('Cashout Checklist Complete');
+    expect(okxSection.textContent).toContain('Payment controls stay hidden across page reloads');
+    expect(container.querySelectorAll('a[href^="solana:"]').length).toBe(0);
+    expect(Array.from(container.querySelectorAll('a')).some((a) => a.textContent?.includes('Send Remainder'))).toBe(
+      false,
+    );
   });
 });

@@ -1101,5 +1101,55 @@ describe('TakeHome R4 regression suite — plan storage, quote matching, shared 
     expect(
       loadPlansMapFromStorage(simThenRealStorage)[buildPlanStorageKey(swapRoute.routeKey, '3000000000')]?.planId,
     ).toBe('plan-real-new');
+
+    // R10 #1a (3-tier associativity): v3 single holds completed real flow A (T1), v3 map holds newer walkthrough B (T2),
+    // and v4 map holds a stale unlocked copy of flow A (T3 > T2). Tombstones collected across all tiers MUST prevent
+    // flow A from resurrecting as unlocked!
+    const flowACompleted = markRemainderCompleted(v3SwapUnlocked, null, '2026-12-07T03:10:00.000Z');
+    const flowBWalkthrough = createSafeCashoutPlan({
+      planId: 'plan-flow-b-walkthrough',
+      mode: 'simulated_walkthrough',
+      route: swapRoute,
+      inputAmount: 3,
+      swapAmountConfirmedByUser: true,
+      totalSellAmount: 300,
+      depositAddress: DEPOSIT_ADDR,
+      probeReference: '5oNDL3swdJJF1g9DzJiZ4ynHXgszjAEpUkxVYejchzrY',
+      remainderReference: '2q7pyhUdiLP3p4G3M6x7U1rY8yQ9a3K2nX4m7W8v5Z1b',
+      nowIso: '2026-12-07T03:20:00.000Z',
+    });
+    const flowAUnlockedLater = {
+      ...v3SwapUnlocked,
+      updatedAt: '2026-12-07T03:30:00.000Z',
+    };
+    const threeTierStorage = createMemoryStorage({
+      takehome_safe_cashout_plan_v3: JSON.stringify(flowACompleted),
+      [LEGACY_V3_MAP_KEY]: JSON.stringify({
+        [buildPlanStorageKey(swapRoute.routeKey, '3000000000')]: flowBWalkthrough,
+      }),
+      [STORAGE_MAP_KEY]: JSON.stringify({
+        [buildPlanStorageKey(swapRoute.routeKey, '3000000000')]: flowAUnlockedLater,
+      }),
+    });
+    const threeTierLoaded = loadPlansMapFromStorage(threeTierStorage)[
+      buildPlanStorageKey(swapRoute.routeKey, '3000000000')
+    ]!;
+    expect(threeTierLoaded.remainderCompletedAt).toBe('2026-12-07T03:10:00.000Z');
+    expect(isRemainderUnlocked(threeTierLoaded)).toBe(false);
+
+    // R10 #1b (Cross-tab stale write): Tab 1 completes real flow A and then switches to walkthrough B
+    // (overwriting the single route slot in v4), then stale Tab 2 attempts to save an unlocked copy of flow A
+    // with a newer updatedAt. Tombstones MUST stamp flow A completed both in return value and on disk!
+    const crossTabStorage = createMemoryStorage();
+    savePlanToStorage(crossTabStorage, flowACompleted);
+    savePlanToStorage(crossTabStorage, flowBWalkthrough);
+    const savedStale = savePlanToStorage(crossTabStorage, flowAUnlockedLater);
+    expect(savedStale.remainderCompletedAt).toBe('2026-12-07T03:10:00.000Z');
+    expect(isRemainderUnlocked(savedStale)).toBe(false);
+    const reloadedCrossTab = loadPlansMapFromStorage(crossTabStorage)[
+      buildPlanStorageKey(swapRoute.routeKey, '3000000000')
+    ]!;
+    expect(reloadedCrossTab.remainderCompletedAt).toBe('2026-12-07T03:10:00.000Z');
+    expect(isRemainderUnlocked(reloadedCrossTab)).toBe(false);
   });
 });

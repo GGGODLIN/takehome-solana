@@ -17,6 +17,7 @@ import {
   Unlock,
 } from 'lucide-react';
 import {
+  applyCompletedTombstone,
   applyOnChainProbeResult,
   attestExchangeCreditReceived,
   buildPlanStorageKey,
@@ -31,13 +32,16 @@ import {
   formatAtomicToDecimal,
   isRemainderUnlocked,
   isValidSolanaAddress,
+  loadCompletedFlowsFromStorage,
   loadLegacySwapPlanForRoute,
   loadPlansMapFromStorage,
   markRemainderCompleted,
   parseDecimalToAtomic,
+  recordCompletedFlow,
   savePlanToStorage,
   selectPreferredPlan,
   updateDepositAddressAndResetProbe,
+  type CompletedFlowsMap,
   type LegacySwapPlanRecord,
   type MarketSnapshot,
   type RouteEvaluation,
@@ -61,6 +65,8 @@ interface SafeCashoutStepperProps {
   marketStale: boolean;
   /** Page-level ref surviving route-switch remounts so completed plans persist even if localStorage throws QuotaExceededError. */
   sessionPlansRef?: RefObject<Record<string, SafeCashoutPlan>>;
+  /** Page-level append-only completed flow tombstones surviving remounts even if localStorage writes fail. */
+  sessionCompletedFlowsRef?: RefObject<CompletedFlowsMap>;
 }
 
 function computeEstimatedSellAtomic(route: RouteEvaluation, inputAmount: number): string {
@@ -78,11 +84,17 @@ function computeEstimatedSellAtomic(route: RouteEvaluation, inputAmount: number)
   return ((reqInAtomic * qOutAtomic) / qInAtomic).toString();
 }
 
-let planSeq = 0;
-
 function generateFreshPlanId(): string {
-  planSeq += 1;
-  return `plan-${Date.now()}-${planSeq}`;
+  if (typeof globalThis.crypto?.randomUUID === 'function') {
+    return `plan-${globalThis.crypto.randomUUID()}`;
+  }
+  if (typeof globalThis.crypto?.getRandomValues === 'function') {
+    const bytes = new Uint8Array(16);
+    globalThis.crypto.getRandomValues(bytes);
+    const hex = Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+    return `plan-${hex}`;
+  }
+  return `plan-${Keypair.generate().publicKey.toBase58()}`;
 }
 
 function generateFreshRef(): string {
@@ -113,6 +125,7 @@ export function SafeCashoutStepper({
   quoteOutOfSync,
   marketStale,
   sessionPlansRef,
+  sessionCompletedFlowsRef,
 }: SafeCashoutStepperProps) {
   const inputMeta = CASHOUT_ASSETS[route.inputAsset];
   const sellMeta = CASHOUT_ASSETS[route.sellAsset];
@@ -142,9 +155,11 @@ export function SafeCashoutStepper({
 
   const verifyReqIdRef = useRef(0);
   const verifyAbortRef = useRef<AbortController | null>(null);
-  // Prefer page-level ref (survives route-switch remounts) with local fallback if standalone
+  // Prefer page-level refs (survive route-switch remounts) with local fallbacks if standalone
   const localFallbackPlansRef = useRef<Record<string, SafeCashoutPlan>>({});
   const memoryPlansRef = sessionPlansRef ?? localFallbackPlansRef;
+  const localFallbackCompletedFlowsRef = useRef<CompletedFlowsMap>({});
+  const completedFlowsRef = sessionCompletedFlowsRef ?? localFallbackCompletedFlowsRef;
 
   const cancelPendingVerify = () => {
     verifyReqIdRef.current += 1;
@@ -159,19 +174,22 @@ export function SafeCashoutStepper({
     };
   }, []);
 
-  // Restore per-(route, inputAmount) plan with isolated legacy migration (v2 direct < v3 < map)
+  // Restore per-(route, inputAmount) plan with isolated legacy migration (v2 direct < v3 < v4) and completed-flow tombstones
   useEffect(() => {
     cancelPendingVerify();
 
     const storage = getSafeLocalStorage();
     setLegacySwapRecord(loadLegacySwapPlanForRoute(storage, route.routeKey));
 
-    const plansMap = loadPlansMapFromStorage(storage);
+    const tombstones: CompletedFlowsMap = {
+      ...loadCompletedFlowsFromStorage(storage),
+      ...completedFlowsRef.current,
+    };
+    const plansMap = loadPlansMapFromStorage(storage, completedFlowsRef.current);
     const storageKey = buildPlanStorageKey(route.routeKey, inputAmountAtomic);
-    const candidate = selectPreferredPlan(
-      memoryPlansRef.current[storageKey] ?? null,
-      plansMap[storageKey] ?? null,
-    );
+    const fromMemory = applyCompletedTombstone(memoryPlansRef.current[storageKey] ?? null, tombstones);
+    const fromDisk = applyCompletedTombstone(plansMap[storageKey] ?? null, tombstones);
+    const candidate = selectPreferredPlan(fromMemory, fromDisk);
     const restored = doesPlanMatchQuote(candidate, route, inputAmountAtomic, estimatedSellAtomic) ? candidate : null;
 
     if (restored) {
@@ -220,19 +238,29 @@ export function SafeCashoutStepper({
     setAddressInput('');
     setConfirmedSwapInput('');
     setPlan(fresh);
-  }, [route, inputAmount, inputAmountAtomic, estimatedSellAtomic, estimatedSellDecimal, memoryPlansRef]);
+  }, [route, inputAmount, inputAmountAtomic, estimatedSellAtomic, estimatedSellDecimal, memoryPlansRef, completedFlowsRef]);
 
   // Verify in render that `plan` strictly matches BOTH the current route AND exact inputAmountAtomic
   const planMatchesRoute = doesPlanMatchQuote(plan, route, inputAmountAtomic, estimatedSellAtomic);
 
-  // Persist crash-resumable state per (routeKey, inputAmountAtomic) only when plan matches current quote
+  // Persist crash-resumable state per (routeKey, inputAmountAtomic) and enforce flow-level completion tombstones
   useEffect(() => {
     if (!plan || !planMatchesRoute) return;
-    const key = buildPlanStorageKey(plan.routeKey, plan.inputAmountAtomic);
-    const existingMem = memoryPlansRef.current[key] ?? null;
-    memoryPlansRef.current[key] = selectPreferredPlan(plan, existingMem) ?? plan;
-    savePlanToStorage(getSafeLocalStorage(), plan);
-  }, [plan, planMatchesRoute, memoryPlansRef]);
+    recordCompletedFlow(completedFlowsRef.current, plan);
+    const storage = getSafeLocalStorage();
+    const effective = savePlanToStorage(storage, plan, completedFlowsRef.current);
+    recordCompletedFlow(completedFlowsRef.current, effective);
+    const tombstones: CompletedFlowsMap = {
+      ...loadCompletedFlowsFromStorage(storage),
+      ...completedFlowsRef.current,
+    };
+    const key = buildPlanStorageKey(effective.routeKey, effective.inputAmountAtomic);
+    const existingMem = applyCompletedTombstone(memoryPlansRef.current[key] ?? null, tombstones);
+    memoryPlansRef.current[key] = selectPreferredPlan(effective, existingMem) ?? effective;
+    if (effective.remainderCompletedAt !== plan.remainderCompletedAt) {
+      setPlan(effective);
+    }
+  }, [plan, planMatchesRoute, memoryPlansRef, completedFlowsRef]);
 
   const activePlan = planMatchesRoute ? plan : null;
   const planSellMeta = activePlan ? CASHOUT_ASSETS[activePlan.sellAsset] : sellMeta;
@@ -416,6 +444,7 @@ export function SafeCashoutStepper({
         generateFreshRef(),
         generateFreshRef(),
         new Date().toISOString(),
+        generateFreshPlanId(),
       );
     });
   };
@@ -564,6 +593,14 @@ export function SafeCashoutStepper({
     if (realExecutionBlocked) return;
     setPlan((prev) => {
       if (!prev) return prev;
+      const tombstones: CompletedFlowsMap = {
+        ...loadCompletedFlowsFromStorage(getSafeLocalStorage()),
+        ...completedFlowsRef.current,
+      };
+      const alreadyCompleted = applyCompletedTombstone(prev, tombstones);
+      if (alreadyCompleted && alreadyCompleted.remainderCompletedAt !== null) {
+        return alreadyCompleted;
+      }
       try {
         return attestExchangeCreditReceived(prev, new Date().toISOString());
       } catch {
