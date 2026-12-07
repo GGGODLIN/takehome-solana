@@ -1008,6 +1008,9 @@ function writeTrieAndShardDoneTimestamp(
       for (let spin = 0; spin < 8; spin += 1) {
         existingParsed = parseDoneTsRaw(rawShardSnap);
         mustWriteSealed = alreadyPreAmbSealed || anyDoneTsSealed || Boolean(existingParsed?.sealedBeforeAmb);
+        if (!mustWriteSealed && hasUnreadableExistingAmbiguousKey(storage, probeReference)) {
+          return anyDoneTsSealed;
+        }
         if (readRawAmbiguousFact(storage, probeReference) !== null) {
           if (readWinningAmbiguousFact(storage, probeReference, hintSlot) !== null) return anyDoneTsSealed;
           mustWriteSealed = true;
@@ -1043,7 +1046,7 @@ function writeTrieAndShardDoneTimestamp(
         if (rawShardSnap !== chosenIso) {
           storage.setItem(shardKey, chosenIso);
         }
-        if (readRawAmbiguousFact(storage, probeReference) === null) {
+        if (isAmbiguousConfirmedAbsent(storage, probeReference)) {
           let prevShardSnap = tryStorageGetItem(storage, shardKey);
           for (let spin = 0; spin < 8; spin += 1) {
             if (!prevShardSnap.ok) break;
@@ -1057,13 +1060,13 @@ function writeTrieAndShardDoneTimestamp(
               anyDoneTsSealed = true;
               break;
             }
-            const ambDuringSeal = readRawAmbiguousFact(storage, probeReference);
-            if (
-              ambDuringSeal !== null &&
-              !afterParsed.sealedBeforeAmb &&
-              readWinningAmbiguousFact(storage, probeReference, hintSlot) !== null
-            ) {
-              break;
+            if (!afterParsed.sealedBeforeAmb && !isAmbiguousConfirmedAbsent(storage, probeReference)) {
+              if (
+                hasUnreadableExistingAmbiguousKey(storage, probeReference) ||
+                readWinningAmbiguousFact(storage, probeReference, hintSlot) !== null
+              ) {
+                break;
+              }
             }
             const verifyShardSnap = tryStorageGetItem(storage, shardKey);
             if (!verifyShardSnap.ok) break;
@@ -1092,12 +1095,18 @@ function writeTrieAndShardDoneTimestamp(
     alreadyPreAmbSealed ||
     anyDoneTsSealed ||
     Boolean(parseDoneTsRaw(safeStorageGetItem(storage, leafKey))?.sealedBeforeAmb);
+  if (!mustSealLeaf && hasUnreadableExistingAmbiguousKey(storage, probeReference)) {
+    return anyDoneTsSealed;
+  }
   if (readRawAmbiguousFact(storage, probeReference) !== null) {
     if (readWinningAmbiguousFact(storage, probeReference, hintSlot) !== null) return anyDoneTsSealed;
     mustSealLeaf = true;
   } else if (!mustSealLeaf) {
     if (parseDoneTsRaw(safeStorageGetItem(storage, leafKey))?.sealedBeforeAmb) {
       mustSealLeaf = true;
+    }
+    if (!mustSealLeaf && hasUnreadableExistingAmbiguousKey(storage, probeReference)) {
+      return anyDoneTsSealed;
     }
     if (readRawAmbiguousFact(storage, probeReference) !== null) {
       if (readWinningAmbiguousFact(storage, probeReference, hintSlot) !== null) return anyDoneTsSealed;
@@ -1110,11 +1119,11 @@ function writeTrieAndShardDoneTimestamp(
     hex12,
     mustSealLeaf ? sealIsoSameByteLength(completedAt) : completedAt,
   );
-  if (mustSealLeaf || readRawAmbiguousFact(storage, probeReference) === null) {
+  if (mustSealLeaf || isAmbiguousConfirmedAbsent(storage, probeReference)) {
     try {
       const leafParsed = parseDoneTsRaw(safeStorageGetItem(storage, leafKey));
       if (leafParsed) {
-        if (!leafParsed.sealedBeforeAmb) {
+        if (!leafParsed.sealedBeforeAmb && (mustSealLeaf || isAmbiguousConfirmedAbsent(storage, probeReference))) {
           storage.setItem(leafKey, sealIsoSameByteLength(leafParsed.iso));
         }
         if (parseDoneTsRaw(safeStorageGetItem(storage, leafKey))?.sealedBeforeAmb) {
@@ -1159,6 +1168,33 @@ function readRawAmbiguousFact(storage: StorageLike | null, probeReference: strin
     return parsed.success ? parsed.data : null;
   } catch {
     return null;
+  }
+}
+
+function hasUnreadableExistingAmbiguousKey(storage: StorageLike | null, probeReference: string): boolean {
+  if (!storage || !probeReference) return false;
+  const ambKey = `${FACT_AMBIGUOUS_KEY_PREFIX}${probeReference}`;
+  const res = tryStorageGetItem(storage, ambKey);
+  return !res.ok && !canConfirmKeyAbsentWithoutGetItem(storage, ambKey);
+}
+
+/**
+ * Positively confirms that `ambKey` is genuinely absent (never treating a `getItem(ambKey)` read error
+ * as absence unless complete enumeration proves `ambKey` is not stored).
+ */
+function isAmbiguousConfirmedAbsent(storage: StorageLike | null, probeReference: string): boolean {
+  if (!storage || !probeReference) return false;
+  const ambKey = `${FACT_AMBIGUOUS_KEY_PREFIX}${probeReference}`;
+  const res = tryStorageGetItem(storage, ambKey);
+  if (!res.ok) {
+    return canConfirmKeyAbsentWithoutGetItem(storage, ambKey);
+  }
+  if (!res.value) return true;
+  try {
+    const parsed = ambiguousFactSchema.safeParse(JSON.parse(res.value));
+    return !parsed.success;
+  } catch {
+    return true;
   }
 }
 
@@ -2365,6 +2401,9 @@ function persistIndependentCompletion(
       for (let spin = 0; spin < 8; spin += 1) {
         existingParsedFlow = parseDoneTsRaw(rawExistingFlow);
         mustSealFlow = Boolean(existingParsedFlow?.sealedBeforeAmb) || (priorPreAmbSealed && !doneTsSealed);
+        if (!mustSealFlow && !doneTsSealed && hasUnreadableExistingAmbiguousKey(storage, ref)) {
+          return false;
+        }
         if (readRawAmbiguousFact(storage, ref) !== null) {
           if (readWinningAmbiguousFact(storage, ref, hintSlot) !== null) {
             return false;
@@ -2407,7 +2446,7 @@ function persistIndependentCompletion(
             const verified = readDirectFlowTombstone(storage, ref);
             flowKeyDurable = Boolean(verified && verified.length > 0);
           }
-          if (flowKeyDurable && !doneTsSealed && readRawAmbiguousFact(storage, ref) === null) {
+          if (flowKeyDurable && !doneTsSealed && isAmbiguousConfirmedAbsent(storage, ref)) {
             let prevFlowSnap = tryStorageGetItem(storage, flowKey);
             for (let spin = 0; spin < 8; spin += 1) {
               if (!prevFlowSnap.ok) break;
@@ -2417,13 +2456,13 @@ function persistIndependentCompletion(
               );
               const sealedAfter = sealIsoSameByteLength(afterChosen);
               if (prevFlowSnap.value === sealedAfter) break;
-              const ambDuringSeal = readRawAmbiguousFact(storage, ref);
-              if (
-                ambDuringSeal !== null &&
-                !afterParsed?.sealedBeforeAmb &&
-                readWinningAmbiguousFact(storage, ref, hintSlot) !== null
-              ) {
-                break;
+              if (!afterParsed?.sealedBeforeAmb && !isAmbiguousConfirmedAbsent(storage, ref)) {
+                if (
+                  hasUnreadableExistingAmbiguousKey(storage, ref) ||
+                  readWinningAmbiguousFact(storage, ref, hintSlot) !== null
+                ) {
+                  break;
+                }
               }
               const verifyFlowSnap = tryStorageGetItem(storage, flowKey);
               if (!verifyFlowSnap.ok) break;
@@ -2498,6 +2537,9 @@ function persistIndependentCompletion(
     let mustSealPlan = built.rawWasSealed || (priorPreAmbSealed && !doneTsSealed);
     let planStabilized = false;
     for (let spin = 0; spin < 8; spin += 1) {
+      if (!mustSealPlan && !doneTsSealed && hasUnreadableExistingAmbiguousKey(storage, ref)) {
+        return flowKeyDurable;
+      }
       if (readRawAmbiguousFact(storage, ref) !== null) {
         if (readWinningAmbiguousFact(storage, ref, hintSlot) !== null) {
           return flowKeyDurable;
@@ -2551,7 +2593,7 @@ function persistIndependentCompletion(
         planKeyDurable &&
         !doneTsSealed &&
         built.cleanSerializable.remainderCompletedAt &&
-        readRawAmbiguousFact(storage, ref) === null
+        isAmbiguousConfirmedAbsent(storage, ref)
       ) {
         // Fixed-point stabilize loop: re-read & merge `planKey` and verify no mutation occurred during `ambKey` check!
         let prevPlanSnap = tryStorageGetItem(storage, planKey);
@@ -2564,13 +2606,13 @@ function persistIndependentCompletion(
             remainderCompletedAt: sealIsoSameByteLength(postBuilt.cleanSerializable.remainderCompletedAt),
           });
           if (prevPlanSnap.value === sealedAfterPlanStr) break;
-          const ambDuringSeal = readRawAmbiguousFact(storage, ref);
-          if (
-            ambDuringSeal !== null &&
-            !postBuilt.rawWasSealed &&
-            readWinningAmbiguousFact(storage, ref, hintSlot) !== null
-          ) {
-            break;
+          if (!postBuilt.rawWasSealed && !isAmbiguousConfirmedAbsent(storage, ref)) {
+            if (
+              hasUnreadableExistingAmbiguousKey(storage, ref) ||
+              readWinningAmbiguousFact(storage, ref, hintSlot) !== null
+            ) {
+              break;
+            }
           }
           const verifyPlanSnap = tryStorageGetItem(storage, planKey);
           if (!verifyPlanSnap.ok) break;
@@ -3271,6 +3313,11 @@ export function savePlanToStorage(
     let doneStabilized = false;
     if (canWriteDoneKey) {
       for (let spin = 0; spin < 8; spin += 1) {
+        if (!mustSealDone && hasUnreadableExistingAmbiguousKey(storage, cleanIncoming.probeReference)) {
+          canWriteDoneKey = false;
+          doneStabilized = false;
+          break;
+        }
         if (readRawAmbiguousFact(storage, cleanIncoming.probeReference) !== null) {
           const postSaveCheckAmb = readWinningAmbiguousFact(storage, cleanIncoming.probeReference, slotHint);
           if (postSaveCheckAmb) {
@@ -3311,45 +3358,38 @@ export function savePlanToStorage(
           storage.setItem(doneKey, JSON.stringify(builtDone.toWriteDone));
           if (
             builtDone.toWriteDone.remainderCompletedAt &&
-            readRawAmbiguousFact(storage, cleanIncoming.probeReference) === null
+            isAmbiguousConfirmedAbsent(storage, cleanIncoming.probeReference)
           ) {
             // Fixed-point stabilize loop: re-read & merge `doneKey` and verify no mutation occurred during `ambKey` check!
             let prevDoneSnap = tryStorageGetItem(storage, doneKey);
-            if (!prevDoneSnap.ok && canConfirmKeyAbsentWithoutGetItem(storage, doneKey)) {
-              storage.setItem(
-                doneKey,
-                JSON.stringify({
-                  ...builtDone.toWriteDone,
-                  remainderCompletedAt: sealIsoSameByteLength(builtDone.toWriteDone.remainderCompletedAt),
-                }),
-              );
-            } else {
-              for (let spin = 0; spin < 8; spin += 1) {
-                if (!prevDoneSnap.ok) break;
-                const postBuiltDone = buildDoneCandidateFromRaw(prevDoneSnap.value);
-                if (!postBuiltDone.toWriteDone.remainderCompletedAt) break;
-                const sealedAfterDoneStr = JSON.stringify({
-                  ...postBuiltDone.toWriteDone,
-                  remainderCompletedAt: sealIsoSameByteLength(postBuiltDone.toWriteDone.remainderCompletedAt),
-                });
-                if (prevDoneSnap.value === sealedAfterDoneStr) break;
-                const ambDuringSeal = readRawAmbiguousFact(storage, cleanIncoming.probeReference);
+            for (let spin = 0; spin < 8; spin += 1) {
+              if (!prevDoneSnap.ok) break;
+              const postBuiltDone = buildDoneCandidateFromRaw(prevDoneSnap.value);
+              if (!postBuiltDone.toWriteDone.remainderCompletedAt) break;
+              const sealedAfterDoneStr = JSON.stringify({
+                ...postBuiltDone.toWriteDone,
+                remainderCompletedAt: sealIsoSameByteLength(postBuiltDone.toWriteDone.remainderCompletedAt),
+              });
+              if (prevDoneSnap.value === sealedAfterDoneStr) break;
+              if (
+                !postBuiltDone.rawWasSealed &&
+                !isAmbiguousConfirmedAbsent(storage, cleanIncoming.probeReference)
+              ) {
                 if (
-                  ambDuringSeal !== null &&
-                  !postBuiltDone.rawWasSealed &&
+                  hasUnreadableExistingAmbiguousKey(storage, cleanIncoming.probeReference) ||
                   readWinningAmbiguousFact(storage, cleanIncoming.probeReference, slotHint) !== null
                 ) {
                   break;
                 }
-                const verifyDoneSnap = tryStorageGetItem(storage, doneKey);
-                if (!verifyDoneSnap.ok) break;
-                if (verifyDoneSnap.value !== prevDoneSnap.value) {
-                  prevDoneSnap = verifyDoneSnap;
-                  continue;
-                }
-                storage.setItem(doneKey, sealedAfterDoneStr);
-                break;
               }
+              const verifyDoneSnap = tryStorageGetItem(storage, doneKey);
+              if (!verifyDoneSnap.ok) break;
+              if (verifyDoneSnap.value !== prevDoneSnap.value) {
+                prevDoneSnap = verifyDoneSnap;
+                continue;
+              }
+              storage.setItem(doneKey, sealedAfterDoneStr);
+              break;
             }
           }
         }

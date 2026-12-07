@@ -3700,20 +3700,24 @@ describe('TakeHome R4 regression suite — plan storage, quote matching, shared 
       const ambHookRef = ambHookRefs[idx]!;
       const ambHookRaw: Record<string, string> = {};
       let firstUnsealedStored = false;
-      let targetReReadAfterFirst = false;
+      let postStoreTargetReads = 0;
       let ambHookFired = false;
       let inInner = false;
       const isAllowedTargetKey = (k: string) =>
         prefix === 'takehome_fact_done_ts_v1:' ? k.startsWith(prefix) && k.endsWith(':0') : k.startsWith(prefix);
+      // `completed_flow_v1` and `completed_plan_v1` perform 1 immediate `verified` read right after `setItem`
+      // before entering the sealing loop, so their `prevSnap` read inside the sealing loop is post-store read #2!
+      const requiredPostStoreReads =
+        prefix === 'takehome_completed_flow_v1:' || prefix === 'takehome_completed_plan_v1:' ? 2 : 1;
       const ambHookStorage: StorageLike = {
         getItem: (k) => {
           if (!inInner && firstUnsealedStored && isAllowedTargetKey(k)) {
-            targetReReadAfterFirst = true;
+            postStoreTargetReads += 1;
           }
           if (
             !inInner &&
             !ambHookFired &&
-            targetReReadAfterFirst &&
+            postStoreTargetReads >= requiredPostStoreReads &&
             k === `takehome_fact_ambiguous_v1:${ambHookRef}`
           ) {
             ambHookFired = true;
@@ -3783,16 +3787,20 @@ describe('TakeHome R4 regression suite — plan storage, quote matching, shared 
         dummy_first_key: '1',
       };
       let failDoneRead = false;
-      let sawDoneReadThrow = false;
+      let pastPersistIndependent = false;
+      let armedConfirmScan = false;
       const enumStorage: StorageLike = {
         getItem: (k) => {
-          if (failDoneRead && k === enumDoneKey) {
-            sawDoneReadThrow = true;
+          if (failDoneRead && pastPersistIndependent && k === enumDoneKey) {
+            armedConfirmScan = true;
             throw new Error('ReadError: transient doneKey failure');
           }
           return k in enumRaw ? enumRaw[k]! : null;
         },
         setItem: (k, v) => {
+          if (failDoneRead && k.startsWith('takehome_completed_plan_v1:')) {
+            pastPersistIndependent = true;
+          }
           if (k !== enumDoneKey) {
             throw new Error('QuotaExceededError');
           }
@@ -3802,10 +3810,10 @@ describe('TakeHome R4 regression suite — plan storage, quote matching, shared 
           return Object.keys(enumRaw).length;
         },
         key: (i) => {
-          if (sawDoneReadThrow && mode === 'sparse-null' && i === 1) {
+          if (armedConfirmScan && mode === 'sparse-null' && i === 1) {
             return null;
           }
-          if (sawDoneReadThrow && mode === 'shrink-mid-scan' && i === 0 && 'dummy_first_key' in enumRaw) {
+          if (armedConfirmScan && mode === 'shrink-mid-scan' && i === 0 && 'dummy_first_key' in enumRaw) {
             const k0 = Object.keys(enumRaw)[0] ?? null;
             delete enumRaw.dummy_first_key;
             return k0;
@@ -3819,27 +3827,30 @@ describe('TakeHome R4 regression suite — plan storage, quote matching, shared 
         remainderCompletedAt: '2026-12-07T11:04:00.000Z',
       });
       failDoneRead = true;
-      sawDoneReadThrow = false;
+      pastPersistIndependent = false;
+      armedConfirmScan = false;
       savePlanToStorage(enumStorage, {
         ...doneA,
         probeReference: enumErrRef,
         remainderCompletedAt: '2026-12-07T11:08:00.000Z',
       });
+      expect(armedConfirmScan).toBe(true);
       failDoneRead = false;
-      sawDoneReadThrow = false;
+      armedConfirmScan = false;
       expect(loadCompletedPlanByRef(enumStorage, enumErrRef)?.remainderCompletedAt).toBe(
         '2026-12-07T11:04:00.000Z',
       );
     }
 
-    // 12a. R27 Medium #1: First-write `ambKey` query interleaving on `shardKey` AND `flowKey` (before any value was
-    // written by the outer `11:08` writer!) MUST re-read target key and preserve the inner writer's `11:04`!
+    // 12a. R27 Medium #1: First-write `ambKey` query interleaving inside `persistIndependentCompletion` on `shardKey`
+    // AND `flowKey` (after `persistIndependentCompletion` started, before outer `11:08` writes!) MUST preserve `11:04`!
     for (const mode of ['shard-only', 'flow-only'] as const) {
       const firstAmbRef =
         mode === 'shard-only'
           ? '5ZWj7a1f8tWkjBESHKgrLmXshuXxqeY9SYcfbshpAqPp'
           : '5ZWj7a1f8tWkjBESHKgrLmXshuXxqeY9SYcfbshpAqPq';
       const firstAmbRaw: Record<string, string> = {};
+      let enteredPersistCompletion = false;
       let sawTargetInitialRead = false;
       let firstAmbHookFired = false;
       let inInnerFirst = false;
@@ -3849,7 +3860,7 @@ describe('TakeHome R4 regression suite — plan storage, quote matching, shared 
           : k.startsWith('takehome_completed_flow_v1:');
       const firstAmbStorage: StorageLike = {
         getItem: (k) => {
-          if (!inInnerFirst && isAllowedFirst(k)) {
+          if (!inInnerFirst && enteredPersistCompletion && isAllowedFirst(k)) {
             sawTargetInitialRead = true;
           }
           if (
@@ -3870,6 +3881,12 @@ describe('TakeHome R4 regression suite — plan storage, quote matching, shared 
           return k in firstAmbRaw ? firstAmbRaw[k]! : null;
         },
         setItem: (k, v) => {
+          if (!inInnerFirst && k.startsWith('takehome_fact_remsig_v1:') && mode === 'flow-only') {
+            enteredPersistCompletion = true;
+          }
+          if (!inInnerFirst && k.startsWith('takehome_fact_attested_v1:') && mode === 'shard-only') {
+            // Note `writeAttestedFact` runs once in `savePlanToStorage` and a 2nd time inside `persistIndependentCompletion`!
+          }
           if (!isAllowedFirst(k)) {
             throw new Error('QuotaExceededError');
           }
@@ -3880,14 +3897,30 @@ describe('TakeHome R4 regression suite — plan storage, quote matching, shared 
         },
         key: (i) => Object.keys(firstAmbRaw)[i] ?? null,
       };
-      const firstAmbRes = savePlanToStorage(firstAmbStorage, { ...doneA, probeReference: firstAmbRef });
+      // Wrap `setItem` counter for `shard-only` so `enteredPersistCompletion` arms right on `persistIndependentCompletion`'s `writeProofFact` (2nd proof write):
+      let proofWriteAttempts = 0;
+      const origSet = firstAmbStorage.setItem;
+      firstAmbStorage.setItem = (k, v) => {
+        if (!inInnerFirst && mode === 'shard-only' && k.startsWith('takehome_fact_proof_v1:')) {
+          proofWriteAttempts += 1;
+          if (proofWriteAttempts >= 4) {
+            enteredPersistCompletion = true;
+          }
+        }
+        origSet(k, v);
+      };
+      const firstAmbRes = savePlanToStorage(firstAmbStorage, {
+        ...doneA,
+        probeReference: firstAmbRef,
+        remainderSentSignature: '5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d11111111111111111111111111111111111111111111',
+      });
       expect(firstAmbHookFired).toBe(true);
       expect(firstAmbRes.remainderCompletedAt).toBe('2026-12-07T11:04:00.000Z');
       expect(getCompletedFlowTimestamp(firstAmbStorage, firstAmbRef)).toBe('2026-12-07T11:04:00.000Z');
     }
 
-    // 12b. R27 Medium #2: When `planKey` or `doneKey` stabilize loop exhausts all 8 retries without stabilizing
-    // (and an earlier `11:04` lands during the 8th rebuild), outer writer MUST skip writing instead of overwriting `11:04`!
+    // 12b. R27 Medium #2: When `planKey` or `doneKey` stabilize loop exhausts all 8 retries inside the target write
+    // block (and an earlier `11:04` lands during the 8th rebuild), outer writer MUST skip writing (0 `setItem` on target)!
     for (const prefix of ['takehome_completed_plan_v1:', 'takehome_done_plan_v6:'] as const) {
       const spinRef =
         prefix === 'takehome_completed_plan_v1:'
@@ -3898,17 +3931,19 @@ describe('TakeHome R4 regression suite — plan storage, quote matching, shared 
           ? `takehome_completed_plan_v1:${spinRef}`
           : buildDonePlanSlotKey(swapRoute.routeKey, '3000000000', spinRef);
       const spinRaw: Record<string, string> = {};
-      let targetReads = 0;
+      let inTargetBlock = false;
+      let blockTargetReads = 0;
       let armedForRebuildMutation = false;
       let spinCount = 0;
+      let outerSetCalls = 0;
       const spinStorage: StorageLike = {
         getItem: (k) => {
-          if (k === spinTargetKey) {
-            targetReads += 1;
-            if (targetReads >= 2 && spinCount < 8) {
+          if (inTargetBlock && k === spinTargetKey) {
+            blockTargetReads += 1;
+            // `blockTargetReads === 1` is `initialRead`; `2..9` are the 8 `verifyBeforeFirst*` checks inside `for (spin = 0..7)`!
+            if (blockTargetReads >= 2 && spinCount < 8) {
               spinCount += 1;
               armedForRebuildMutation = true;
-              // Return a distinct valid plan on each verify check so all 8 spins observe instability:
               const syntheticSec = String(50 - spinCount).padStart(2, '0');
               const mutated = JSON.stringify({
                 ...doneA,
@@ -3930,9 +3965,18 @@ describe('TakeHome R4 regression suite — plan storage, quote matching, shared 
           return k in spinRaw ? spinRaw[k]! : null;
         },
         setItem: (k, v) => {
+          if (prefix === 'takehome_completed_plan_v1:' && k.startsWith('takehome_completed_flow_v1:')) {
+            // `flowKey` write failed right before `planKey` block begins!
+            inTargetBlock = true;
+          }
+          if (prefix === 'takehome_done_plan_v6:' && k.startsWith('takehome_completed_plan_v1:')) {
+            // `planKey` write failed at the very end of `persistIndependentCompletion`, right before `doneKey` block begins!
+            inTargetBlock = true;
+          }
           if (k !== spinTargetKey) {
             throw new Error('QuotaExceededError');
           }
+          outerSetCalls += 1;
           spinRaw[k] = v;
         },
         get length() {
@@ -3942,10 +3986,100 @@ describe('TakeHome R4 regression suite — plan storage, quote matching, shared 
       };
       savePlanToStorage(spinStorage, { ...doneA, probeReference: spinRef });
       expect(spinCount).toBe(8);
-      targetReads = 100;
+      expect(outerSetCalls).toBe(0);
+      inTargetBlock = false;
       expect(loadCompletedPlanByRef(spinStorage, spinRef)?.remainderCompletedAt).toBe(
         '2026-12-07T11:04:00.000Z',
       );
+    }
+
+    // 13a. R28 Medium #1: If `AMBIGUOUS` lands during the final target-key verify read of the 1st-write stabilize loop
+    // AND `getItem(ambKey)` temporarily throws during the sealing checks (while `ambKey` is present on disk!),
+    // `shardKey`, `flowKey`, `planKey`, and `doneKey` MUST NOT mint a `'t'` seal and MUST stay `AMBIGUOUS` once readable!
+    const ambReadErrRefs = [
+      '5ZWj7a1f8tWkjBESHKgrLmXshuXxqeY9SYcfbshpAqPt',
+      '5ZWj7a1f8tWkjBESHKgrLmXshuXxqeY9SYcfbshpAqPu',
+      '5ZWj7a1f8tWkjBESHKgrLmXshuXxqeY9SYcfbshpAqPv',
+      '5ZWj7a1f8tWkjBESHKgrLmXshuXxqeY9SYcfbshpAqPw',
+    ] as const;
+    for (let idx = 0; idx < completionPrefixes.length; idx += 1) {
+      const prefix = completionPrefixes[idx]!;
+      const errRef = ambReadErrRefs[idx]!;
+      const ambKey = `takehome_fact_ambiguous_v1:${errRef}`;
+      const errRaw: Record<string, string> = {};
+      const isAllowedErrKey = (k: string) =>
+        prefix === 'takehome_fact_done_ts_v1:' ? k.startsWith(prefix) && k.endsWith(':0') : k.startsWith(prefix);
+      let enteredWritePhase = false;
+      let targetReadsInPhase = 0;
+      let throwOnAmbRead = false;
+      const errStorage: StorageLike = {
+        getItem: (k) => {
+          if (throwOnAmbRead && k === ambKey) {
+            throw new Error('ReadError: transient ambKey read error');
+          }
+          if (enteredWritePhase && isAllowedErrKey(k)) {
+            targetReadsInPhase += 1;
+            // `targetReadsInPhase === 2` is `verifyShard` / `verifyFlow` / `verifyBeforeFirst*` right after `ambKey` checked null!
+            if (targetReadsInPhase === 2 && !(ambKey in errRaw)) {
+              errRaw[ambKey] = JSON.stringify({
+                checkedAt: '2026-12-07T11:07:30.000Z',
+                detail: 'Ambiguous persisted before first unsealed completion write',
+              });
+              throwOnAmbRead = true;
+            }
+          }
+          return k in errRaw ? errRaw[k]! : null;
+        },
+        setItem: (k, v) => {
+          if (prefix === 'takehome_fact_done_ts_v1:' && k.startsWith('takehome_fact_attested_v1:')) {
+            // 2nd attested write is inside `persistIndependentCompletion` right before `writeTrieAndShardDoneTimestamp`
+          }
+          if (prefix === 'takehome_completed_flow_v1:' && k.startsWith('takehome_fact_remsig_v1:')) {
+            enteredWritePhase = true;
+          }
+          if (prefix === 'takehome_completed_plan_v1:' && k.startsWith('takehome_completed_flow_v1:')) {
+            enteredWritePhase = true;
+          }
+          if (prefix === 'takehome_done_plan_v6:' && k.startsWith('takehome_completed_plan_v1:')) {
+            enteredWritePhase = true;
+          }
+          if (!isAllowedErrKey(k)) {
+            throw new Error('QuotaExceededError');
+          }
+          errRaw[k] = v;
+        },
+        get length() {
+          return Object.keys(errRaw).length;
+        },
+        key: (i) => Object.keys(errRaw)[i] ?? null,
+      };
+      let errProofAttempts = 0;
+      const origErrSet = errStorage.setItem;
+      errStorage.setItem = (k, v) => {
+        if (prefix === 'takehome_fact_done_ts_v1:' && k.startsWith('takehome_fact_proof_v1:')) {
+          errProofAttempts += 1;
+          if (errProofAttempts >= 4) enteredWritePhase = true;
+        }
+        origErrSet(k, v);
+      };
+      savePlanToStorage(errStorage, {
+        ...doneA,
+        probeReference: errRef,
+        remainderSentSignature: '5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d11111111111111111111111111111111111111111111',
+      });
+      expect(ambKey in errRaw).toBe(true);
+      throwOnAmbRead = false;
+      expect(getCompletedFlowTimestamp(errStorage, errRef)).toBeNull();
+      expect(
+        loadPlanForReference(
+          errStorage,
+          swapRoute.routeKey,
+          '3000000000',
+          errRef,
+          undefined,
+          { ...baseA, probeReference: errRef },
+        )?.probeStatus,
+      ).toBe('AMBIGUOUS');
     }
   });
 });
