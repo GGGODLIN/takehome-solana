@@ -3359,5 +3359,177 @@ describe('TakeHome R4 regression suite — plan storage, quote matching, shared 
     expect(loadCompletedFlowsFromStorage(normMapStorage)['5ZWj7a1f8tWkjBESHKgrLmXshuXxqeY9SYcfbshpAqP9']).toBe(
       '2026-12-07T11:08:00.000Z',
     );
+
+    // 9a. R24 High #1a: Interleaved writer seals `11:08` + `ambKey` lands MID-SAVE (after initial pre-amb check,
+    // right when `savePlanToStorage(11:04)` reads `doneKey` / `readAttestedFact`) while quota ONLY allows `done_plan_v6:`!
+    const midSaveSealRef = '5ZWj7a1f8tWkjBESHKgrLmXshuXxqeY9SYcfbshpAqPa';
+    const midSaveDoneKey = buildDonePlanSlotKey(swapRoute.routeKey, '3000000000', midSaveSealRef);
+    const midSaveRaw: Record<string, string> = {};
+    let midInterleaved = false;
+    let inInnerWriter = false;
+    let sawInitialDoneKeyRead = false;
+    const midSaveStorage: StorageLike = {
+      getItem: (k) => {
+        if (!inInnerWriter && k === midSaveDoneKey && !(k in midSaveRaw)) {
+          sawInitialDoneKeyRead = true;
+        }
+        if (
+          sawInitialDoneKeyRead &&
+          !midInterleaved &&
+          !inInnerWriter &&
+          k.startsWith('takehome_fact_attested_v1:') &&
+          k.includes(midSaveSealRef)
+        ) {
+          // Fires right AFTER `doneKey` was initially read as `null` inside `savePlanToStorage`'s `doneKey` block!
+          midInterleaved = true;
+          inInnerWriter = true;
+          savePlanToStorage(midSaveStorage, { ...doneA, probeReference: midSaveSealRef });
+          midSaveRaw[`takehome_fact_ambiguous_v1:${midSaveSealRef}`] = JSON.stringify({
+            checkedAt: '2026-12-07T11:09:00.000Z',
+            detail: 'Interleaved ambiguous after 11:08 sealed mid-save',
+          });
+          inInnerWriter = false;
+        }
+        return k in midSaveRaw ? midSaveRaw[k]! : null;
+      },
+      setItem: (k, v) => {
+        if (!k.startsWith('takehome_done_plan_v6:') && !k.startsWith('takehome_fact_ambiguous_v1:')) {
+          throw new Error('QuotaExceededError');
+        }
+        midSaveRaw[k] = v;
+      },
+      get length() {
+        return Object.keys(midSaveRaw).length;
+      },
+      key: (i) => Object.keys(midSaveRaw)[i] ?? null,
+    };
+    const midSaveRes = savePlanToStorage(midSaveStorage, {
+      ...doneA,
+      probeReference: midSaveSealRef,
+      remainderCompletedAt: '2026-12-07T11:04:00.000Z',
+    });
+    expect(midInterleaved).toBe(true);
+    expect(midSaveRes.probeStatus).not.toBe('AMBIGUOUS');
+    expect(midSaveRes.remainderCompletedAt).toBe('2026-12-07T11:04:00.000Z');
+    expect(getCompletedFlowTimestamp(midSaveStorage, midSaveSealRef)).toBe('2026-12-07T11:04:00.000Z');
+    expect(loadCompletedPlanByRef(midSaveStorage, midSaveSealRef)?.remainderCompletedAt).toBe(
+      '2026-12-07T11:04:00.000Z',
+    );
+    expect(loadCompletedFlowsFromStorage(midSaveStorage)[midSaveSealRef]).toBe('2026-12-07T11:04:00.000Z');
+
+    // 9b. R24 High #1b: Only `flowKey` sealed before `ambKey`, then quota restores `planKey` (while `done_ts` still
+    // fails quota): newly written `planKey` MUST ALSO carry the `'t'` seal (not `'T'`), surviving `flowKey` eviction!
+    const crossKeySealRef = '5ZWj7a1f8tWkjBESHKgrLmXshuXxqeY9SYcfbshpAqPb';
+    const crossKeyRaw: Record<string, string> = {};
+    let allowPlanKey = false;
+    const crossKeyStorage: StorageLike = {
+      getItem: (k) => (k in crossKeyRaw ? crossKeyRaw[k]! : null),
+      setItem: (k, v) => {
+        const okFlow = k.startsWith('takehome_completed_flow_v1:');
+        const okPlan = allowPlanKey && k.startsWith('takehome_completed_plan_v1:');
+        if (!okFlow && !okPlan) {
+          throw new Error('QuotaExceededError');
+        }
+        crossKeyRaw[k] = v;
+      },
+      get length() {
+        return Object.keys(crossKeyRaw).length;
+      },
+      key: (i) => Object.keys(crossKeyRaw)[i] ?? null,
+    };
+    savePlanToStorage(crossKeyStorage, { ...doneA, probeReference: crossKeySealRef });
+    crossKeyRaw[`takehome_fact_ambiguous_v1:${crossKeySealRef}`] = JSON.stringify({
+      checkedAt: '2026-12-07T11:09:00.000Z',
+      detail: 'Late ambiguous after flowKey sealed',
+    });
+    allowPlanKey = true;
+    savePlanToStorage(crossKeyStorage, { ...doneA, probeReference: crossKeySealRef });
+    const rawPlanAfterRestore = crossKeyRaw[`takehome_completed_plan_v1:${crossKeySealRef}`]!;
+    expect(JSON.parse(rawPlanAfterRestore).remainderCompletedAt).toBe('2026-12-07t11:08:00.000Z');
+    delete crossKeyRaw[`takehome_completed_flow_v1:${crossKeySealRef}`];
+    expect(getCompletedFlowTimestamp(crossKeyStorage, crossKeySealRef)).toBe('2026-12-07T11:08:00.000Z');
+
+    // 9c. R24 Medium #2: Two R20 flows at same `(bornMs, seq)` where A (`hashA`) holds `activeRefKey` and NO 18-hex leaf,
+    // while B (`hashB > hashA`) holds the ONLY 18-hex leaf (even without `:B:${hex16}`): re-saving A MUST keep B active!
+    const asym18Raw: Record<string, string> = {
+      [`takehome_draft_v6:${slotKey}::${tieR20RefA}`]: JSON.stringify({ ...baseA, probeReference: tieR20RefA }),
+      [`takehome_draft_v6:${slotKey}::${tieR20RefB}`]: JSON.stringify({ ...flowB, probeReference: tieR20RefB }),
+      [`takehome_flow_born_v1:${tieR20RefA}`]: JSON.stringify({ bornMs: sameTieMs, seq: 1 }),
+      [`takehome_flow_born_v1:${tieR20RefB}`]: JSON.stringify({ bornMs: sameTieMs, seq: 1 }),
+      [`takehome_active_ref_v1:${slotKey}`]: tieR20RefA,
+      [`takehome_slot_birth_v1:${slotKey}:L:${hex18TieB}`]: tieR20RefB,
+    };
+    for (let d = 1; d < 16; d += 1) {
+      asym18Raw[`takehome_slot_birth_v1:${slotKey}:B:${hex18TieB.slice(0, d)}`] = '1';
+    }
+    // Intentionally omit depth-16 `:B:${hex16Tie}` AND still keep `:B:${hex18TieB.slice(0, 17)}` + `:B:${hex16Tie}` tested both ways:
+    const asym18WithB16 = createMemoryStorage({
+      ...asym18Raw,
+      [`takehome_slot_birth_v1:${slotKey}:B:${hex16Tie}`]: '1',
+      [`takehome_slot_birth_v1:${slotKey}:B:${hex18TieB.slice(0, 17)}`]: '1',
+    });
+    expect(r20TieMod.loadPlanForSlot(asym18WithB16, swapRoute.routeKey, '3000000000')?.probeReference).toBe(
+      tieR20RefB,
+    );
+    r20TieMod.savePlanToStorage(asym18WithB16, {
+      ...baseA,
+      probeReference: tieR20RefA,
+      updatedAt: '2026-12-07T11:40:00.000Z',
+    });
+    expect(r20TieMod.loadPlanForSlot(asym18WithB16, swapRoute.routeKey, '3000000000')?.probeReference).toBe(
+      tieR20RefB,
+    );
+    // Even if `:L:${hex16Tie}` was already backfilled with ONLY `tieR20RefA`, B's 18-hex leaf (`hashB > hashA`) STILL wins!
+    const asym18Backfilled = createMemoryStorage({
+      ...asym18Raw,
+      [`takehome_slot_birth_v1:${slotKey}:B:${hex16Tie}`]: '1',
+      [`takehome_slot_birth_v1:${slotKey}:B:${hex18TieB.slice(0, 17)}`]: '1',
+      [`takehome_slot_birth_v1:${slotKey}:L:${hex16Tie}`]: tieR20RefA,
+    });
+    expect(r20TieMod.loadPlanForSlot(asym18Backfilled, swapRoute.routeKey, '3000000000')?.probeReference).toBe(
+      tieR20RefB,
+    );
+    // And even when `:B:${hex16Tie}` was missing from quota and A is re-saved directly on `asym18Raw`, B STILL wins!
+    const asym18NoB16Raw: Record<string, string> = {
+      ...asym18Raw,
+      [`takehome_slot_birth_v1:${slotKey}:B:${hex16Tie}`]: '1',
+      [`takehome_slot_birth_v1:${slotKey}:B:${hex18TieB.slice(0, 17)}`]: '1',
+    };
+    const asym18NoB16 = createMemoryStorage(asym18NoB16Raw);
+    delete asym18NoB16Raw[`takehome_slot_birth_v1:${slotKey}:B:${hex16Tie}`];
+    r20TieMod.savePlanToStorage(asym18NoB16, {
+      ...baseA,
+      probeReference: tieR20RefA,
+      updatedAt: '2026-12-07T11:45:00.000Z',
+    });
+    // Restore `:B:${hex16Tie}` so trie reader sees 18-hex leaf B while `:L:${hex16Tie}` was backfilled by A:
+    asym18NoB16Raw[`takehome_slot_birth_v1:${slotKey}:B:${hex16Tie}`] = '1';
+    expect(r20TieMod.loadPlanForSlot(asym18NoB16, swapRoute.routeKey, '3000000000')?.probeReference).toBe(
+      tieR20RefB,
+    );
+
+    // 9d. R24 Medium #3: Storage adapter where `getItem(doneKey)` throws `SecurityError` while `setItem(doneKey)`
+    // succeeds MUST NOT throw an uncaught error out of `savePlanToStorage`!
+    const secErrRef = '5ZWj7a1f8tWkjBESHKgrLmXshuXxqeY9SYcfbshpAqPc';
+    const secErrDoneKey = buildDonePlanSlotKey(swapRoute.routeKey, '3000000000', secErrRef);
+    const secErrRaw: Record<string, string> = {};
+    const secErrStorage: StorageLike = {
+      getItem: (k) => {
+        if (k === secErrDoneKey) {
+          throw new Error('SecurityError: blocked doneKey read');
+        }
+        return k in secErrRaw ? secErrRaw[k]! : null;
+      },
+      setItem: (k, v) => {
+        secErrRaw[k] = v;
+      },
+      get length() {
+        return Object.keys(secErrRaw).length;
+      },
+      key: (i) => Object.keys(secErrRaw)[i] ?? null,
+    };
+    const secSaved = savePlanToStorage(secErrStorage, { ...doneA, probeReference: secErrRef });
+    expect(secSaved.remainderCompletedAt).toBe('2026-12-07T11:08:00.000Z');
+    expect(secErrRaw[secErrDoneKey]).toBeDefined();
   });
 });
