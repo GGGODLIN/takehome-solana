@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import {
   applyOnChainProbeResult,
   attestExchangeCreditReceived,
+  buildPlanSlotItemKey,
   buildPlanStorageKey,
   buildSolanaPayUri,
   CASHOUT_ASSETS,
@@ -16,6 +17,7 @@ import {
   isValidSolanaAddress,
   LEGACY_V3_MAP_KEY,
   loadLegacySwapPlanForRoute,
+  loadPlanForSlot,
   loadPlansMapFromStorage,
   markRemainderCompleted,
   OFFRAMP_REGISTRY,
@@ -1018,7 +1020,7 @@ describe('TakeHome R4 regression suite — plan storage, quote matching, shared 
     );
     expect(isRemainderUnlocked(mergedRace[buildPlanStorageKey(swapRoute.routeKey, '3000000000')]!)).toBe(false);
 
-    // R8 #1b: Saving another route to v4 MUST NOT clone untouched v3 routes as stale copies into v4
+    // R8 #1b: Saving another route MUST write ONLY its own disjoint v5 slot key and NEVER clone untouched v3 routes!
     const v3OnlyStorage = createMemoryStorage({
       [LEGACY_V3_MAP_KEY]: JSON.stringify({
         [buildPlanStorageKey(swapRoute.routeKey, '3000000000')]: v3SwapUnlocked,
@@ -1037,9 +1039,9 @@ describe('TakeHome R4 regression suite — plan storage, quote matching, shared 
       nowIso: MOCK_NOW,
     });
     savePlanToStorage(v3OnlyStorage, otherV4Plan);
-    const persistedV4Raw = JSON.parse(v3OnlyStorage.store[STORAGE_MAP_KEY]!) as Record<string, unknown>;
-    expect(persistedV4Raw[buildPlanStorageKey(swapRoute.routeKey, '3000000000')]).toBeUndefined();
-    expect(persistedV4Raw[buildPlanStorageKey(swapRoute.routeKey, '2000000000')]).toBeDefined();
+    expect(v3OnlyStorage.store[buildPlanSlotItemKey(swapRoute.routeKey, '3000000000')]).toBeUndefined();
+    expect(v3OnlyStorage.store[buildPlanSlotItemKey(swapRoute.routeKey, '2000000000')]).toBeDefined();
+    expect(v3OnlyStorage.store[STORAGE_MAP_KEY]).toBeUndefined();
 
     // R8 #3: Quarantined suspicious swap record sitting ONLY in legacy single key `takehome_safe_cashout_plan_v3`
     // MUST be excluded from payable map AND surfaced read-only by loadLegacySwapPlanForRoute
@@ -1248,5 +1250,36 @@ describe('TakeHome R4 regression suite — plan storage, quote matching, shared 
       loadPlansMapFromStorage(collisionStorage)[buildPlanStorageKey('kraken_usdc_eur', '500000000')]
         ?.remainderCompletedAt,
     ).toBeNull();
+
+    // R12 #1 (Disjoint per-slot v5 keys under tombstone quota failure):
+    // Tab A completes route A while its tombstone hits quota (only route A's slot holds completion).
+    // Tab B concurrently writes route B (even after reading storage before A completed).
+    // Route B MUST NEVER touch or clobber route A's disjoint slot key!
+    const disjointStore: Record<string, string> = {};
+    const disjointQuotaStorage: StorageLike = {
+      getItem: (k: string) => (k in disjointStore ? disjointStore[k]! : null),
+      setItem: (k: string, v: string) => {
+        if (k === `takehome_completed_flow_v1:${flowACompleted.probeReference}`) {
+          throw new Error('QuotaExceededError');
+        }
+        disjointStore[k] = v;
+      },
+      get length() {
+        return Object.keys(disjointStore).length;
+      },
+      key: (i: number) => Object.keys(disjointStore)[i] ?? null,
+    };
+    // Both routes start unlocked
+    savePlanToStorage(disjointQuotaStorage, v3SwapUnlocked);
+    savePlanToStorage(disjointQuotaStorage, krakenLegacyUnlocked);
+    // Tab A completes route A (tombstone fails quota, v5 slot succeeds)
+    savePlanToStorage(disjointQuotaStorage, flowACompleted);
+    expect(disjointStore[`takehome_completed_flow_v1:${flowACompleted.probeReference}`]).toBeUndefined();
+    // Tab B writes route B concurrently
+    savePlanToStorage(disjointQuotaStorage, markRemainderCompleted(krakenLegacyUnlocked, null, '2026-12-07T03:45:00.000Z'));
+    // Route A MUST remain strictly completed!
+    const reloadedRouteA = loadPlanForSlot(disjointQuotaStorage, swapRoute.routeKey, '3000000000');
+    expect(reloadedRouteA?.remainderCompletedAt).toBe('2026-12-07T03:10:00.000Z');
+    expect(isRemainderUnlocked(reloadedRouteA!)).toBe(false);
   });
 });

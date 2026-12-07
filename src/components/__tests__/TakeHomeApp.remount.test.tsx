@@ -10,6 +10,7 @@ import {
   createSafeCashoutPlan,
   evaluateCashoutRoutes,
   LEGACY_V3_MAP_KEY,
+  loadPlanForSlot,
   markRemainderCompleted,
   savePlanToStorage,
   STORAGE_MAP_KEY,
@@ -544,5 +545,69 @@ describe('TakeHomeApp + SafeCashoutStepper route-switch remount & tombstone regr
     expect(writeTextMock).not.toHaveBeenCalled();
     expect(container.textContent).toContain('Cashout Checklist Complete');
     expect(container.querySelectorAll('a[href^="solana:"]').length).toBe(0);
+  });
+
+  it('preserves on-chain probeSignature, probeSlot, and probeCheckedAt on disk when a stale Step 2 tab receives StorageEvent completion', async () => {
+    const receipt = buildFixtureReceipt();
+    const okxRoute = receipt.rankedRoutes.find((r) => r.exchangeId === 'okex')!;
+
+    // Tab 2 starts at Step 2 (PROBE_REQUIRED, probeSignature=null, probeSlot=null, probeCheckedAt=null)
+    const step2Plan = createSafeCashoutPlan({
+      planId: 'plan-step2-audit-preserve',
+      mode: 'real',
+      route: okxRoute,
+      inputAmount: 500,
+      swapAmountConfirmedByUser: true,
+      totalSellAmount: 500,
+      depositAddress: DEPOSIT_ADDR,
+      probeReference: PROBE_REF_A,
+      remainderReference: REM_REF_A,
+      nowIso: '2026-12-07T11:50:00.000Z',
+    });
+    savePlanToStorage(window.localStorage, step2Plan);
+
+    await act(async () => {
+      root.render(React.createElement(TakeHomeApp, { initialReceipt: receipt }));
+    });
+    expect(container.querySelectorAll('a[href^="solana:"]').length).toBe(1);
+
+    // Tab 1 verifies probe on-chain (recording probeSignature, probeSlot, probeCheckedAt) and completes the cashout!
+    const expectedSig = 'SigPreserve111111111111111111111111111111111111111111111111111111111111111111111111111';
+    const expectedSlot = 310_000_099;
+    const expectedCheckedAt = '2026-12-07T11:51:00.000Z';
+    const completedByTab1 = markRemainderCompleted(
+      attestExchangeCreditReceived(
+        applyOnChainProbeResult(step2Plan, {
+          status: 'ONCHAIN_VERIFIED_AWAITING_CREDIT',
+          signature: expectedSig,
+          slot: expectedSlot,
+          detail: 'Finalized on Solana mainnet.',
+          checkedAt: expectedCheckedAt,
+        }),
+        '2026-12-07T11:52:00.000Z',
+      ),
+      null,
+      '2026-12-07T11:53:00.000Z',
+    );
+    savePlanToStorage(window.localStorage, completedByTab1);
+
+    // Stale Step 2 Tab 2 receives StorageEvent completion
+    await act(async () => {
+      window.dispatchEvent(
+        new StorageEvent('storage', {
+          key: buildCompletedFlowKey(PROBE_REF_A),
+          newValue: '2026-12-07T11:53:00.000Z',
+        }),
+      );
+    });
+
+    // Tab 2 UI locks immediately AND on-disk audit fields MUST NOT be overwritten with null!
+    expect(container.textContent).toContain('Cashout Checklist Complete');
+    expect(container.querySelectorAll('a[href^="solana:"]').length).toBe(0);
+    const persisted = loadPlanForSlot(window.localStorage, okxRoute.routeKey, '500000000');
+    expect(persisted?.remainderCompletedAt).toBe('2026-12-07T11:53:00.000Z');
+    expect(persisted?.probeSignature).toBe(expectedSig);
+    expect(persisted?.probeSlot).toBe(expectedSlot);
+    expect(persisted?.probeCheckedAt).toBe(expectedCheckedAt);
   });
 });

@@ -1,6 +1,11 @@
 import { z } from 'zod';
 import type { RouteEvaluation, SafeCashoutPlan } from './types';
 
+/** Disjoint per-slot authoritative key prefix (`takehome_plan_v5:<routeKey>::<inputAmountAtomic>` -> SafeCashoutPlan JSON). */
+export const PLAN_SLOT_KEY_PREFIX = 'takehome_plan_v5:';
+/** Best-effort slot index for minimal 2-method StorageLike implementations without `length`/`key(i)`. */
+export const PLAN_SLOT_INDEX_KEY = 'takehome_plan_v5_index';
+/** Read-only legacy v4 shared map key (migrated on read; never rewritten so concurrent tabs on different routes cannot clobber each other). */
 export const STORAGE_MAP_KEY = 'takehome_safe_cashout_plans_v4';
 export const LEGACY_V3_MAP_KEY = 'takehome_safe_cashout_plans_v3';
 /** Read-only legacy blob tombstone key (new writes use disjoint per-flow keys to eliminate cross-tab lost updates). */
@@ -21,6 +26,8 @@ export type CompletedFlowsMap = Record<string, string>;
 export interface StorageLike {
   getItem(key: string): string | null;
   setItem(key: string, value: string): void;
+  readonly length?: number;
+  key?(index: number): string | null;
 }
 
 export const savedPlanV3Schema = z.object({
@@ -76,18 +83,22 @@ export const savedPlanV2Schema = savedPlanV3Schema.omit({
 export type LegacySwapPlanRecord = z.infer<typeof savedPlanV2Schema>;
 
 /**
- * Composite storage key anchoring every plan strictly to BOTH its route AND its exact input amount.
- * Prevents a re-quote with a different input amount (e.g. 3 SOL -> 1 SOL) from colliding with or
- * overwriting an active/completed plan for another amount.
+ * Composite slot identifier anchoring every plan strictly to BOTH its route AND its exact input amount.
  */
 export function buildPlanStorageKey(routeKey: string, inputAmountAtomic: string): string {
   return `${routeKey}::${inputAmountAtomic}`;
 }
 
 /**
+ * Disjoint per-slot localStorage key so concurrent writes on different routes or amounts
+ * NEVER read-modify-write a shared JSON map and cannot overwrite each other even under quota errors.
+ */
+export function buildPlanSlotItemKey(routeKey: string, inputAmountAtomic: string): string {
+  return `${PLAN_SLOT_KEY_PREFIX}${buildPlanStorageKey(routeKey, inputAmountAtomic)}`;
+}
+
+/**
  * Per-flow immutable tombstone key keyed by cryptographic `probeReference` (256-bit Solana pubkey).
- * Because every flow writes to its own disjoint key, concurrent tabs completing different flows
- * NEVER suffer read-modify-write lost updates, and legacy sequential `planId` values NEVER collide across routes.
  */
 export function buildCompletedFlowKey(probeReference: string): string {
   return `${COMPLETED_FLOW_KEY_PREFIX}${probeReference}`;
@@ -117,15 +128,43 @@ export function doesPlanMatchQuote(
   if (!plan.requiresSwap) {
     return plan.totalSellAmountAtomic === estimatedSellAtomic;
   }
-  // For swap routes on the exact same route + inputAmountAtomic, preserve the plan identity across
-  // live Jupiter re-quotes (both confirmed real plans and unconfirmed real/walkthrough plans).
   return true;
+}
+
+/**
+ * Preserves verified on-chain audit fields when merging two snapshots of the SAME cryptographic flow
+ * (`probeReference` match), ensuring a stale tab syncing completion NEVER nulls out `probeSignature`,
+ * `probeSlot`, `probeCheckedAt`, `creditAttestedAt`, or `remainderSentSignature`.
+ */
+function enrichSameFlowPlan(winner: SafeCashoutPlan, other: SafeCashoutPlan): SafeCashoutPlan {
+  const probeSignature = winner.probeSignature ?? other.probeSignature;
+  const probeSlot = winner.probeSlot ?? other.probeSlot;
+  const probeCheckedAt = winner.probeCheckedAt ?? other.probeCheckedAt;
+  const creditAttestedAt = winner.creditAttestedAt ?? other.creditAttestedAt;
+  const remainderSentSignature = winner.remainderSentSignature ?? other.remainderSentSignature;
+  const remainderCompletedAt = winner.remainderCompletedAt ?? other.remainderCompletedAt;
+  const probeDetail =
+    !winner.probeSignature && other.probeSignature && other.probeDetail.length > 0
+      ? other.probeDetail
+      : winner.probeDetail;
+
+  return {
+    ...winner,
+    probeSignature,
+    probeSlot,
+    probeCheckedAt,
+    probeDetail,
+    creditAttestedAt,
+    remainderSentSignature,
+    remainderCompletedAt,
+  };
 }
 
 /**
  * Chooses the safer, fresher candidate between two versions of a `(routeKey, inputAmountAtomic)` plan:
  * - For the SAME cryptographic payment flow (`probeReference` match), a completed plan
- *   (`remainderCompletedAt !== null`) NEVER regresses to unlocked.
+ *   (`remainderCompletedAt !== null`) NEVER regresses to unlocked, and verified on-chain fields
+ *   (`probeSignature`, `probeSlot`, `probeCheckedAt`, etc.) are preserved across both snapshots.
  * - For DIFFERENT explicitly started payment flows (e.g., user completes Judge Walkthrough then
  *   starts a brand-new Real Solana Pay plan), the newer `updatedAt` wins (with `preferred` breaking ties).
  */
@@ -141,16 +180,20 @@ export function selectPreferredPlan(
   if (isSameFlow) {
     const prefCompleted = preferred.remainderCompletedAt !== null;
     const fallCompleted = fallback.remainderCompletedAt !== null;
-    if (prefCompleted && !fallCompleted) return preferred;
-    if (fallCompleted && !prefCompleted) return fallback;
+    if (prefCompleted && !fallCompleted) return enrichSameFlowPlan(preferred, fallback);
+    if (fallCompleted && !prefCompleted) return enrichSameFlowPlan(fallback, preferred);
   }
 
   const prefMs = Date.parse(preferred.updatedAt);
   const fallMs = Date.parse(fallback.updatedAt);
-  if (Number.isFinite(prefMs) && Number.isFinite(fallMs)) {
-    return prefMs >= fallMs ? preferred : fallback;
+  let winner = preferred;
+  let other = fallback;
+  if (Number.isFinite(prefMs) && Number.isFinite(fallMs) && fallMs > prefMs) {
+    winner = fallback;
+    other = preferred;
   }
-  return preferred;
+
+  return isSameFlow ? enrichSameFlowPlan(winner, other) : winner;
 }
 
 /**
@@ -167,14 +210,64 @@ export function recordCompletedFlow(
   }
 }
 
+function collectV5SlotItemKeys(storage: StorageLike): Set<string> {
+  const keys = new Set<string>();
+
+  // 1. Real Web Storage key enumeration (zero reliance on index key!)
+  try {
+    if (typeof storage.length === 'number' && typeof storage.key === 'function') {
+      for (let i = 0; i < storage.length; i += 1) {
+        const k = storage.key(i);
+        if (k && k.startsWith(PLAN_SLOT_KEY_PREFIX)) {
+          keys.add(k);
+        }
+      }
+    }
+  } catch {
+    // Isolate storage enumeration errors
+  }
+
+  // 2. Fallback slot index for minimal 2-method StorageLike implementations
+  try {
+    const rawIndex = storage.getItem(PLAN_SLOT_INDEX_KEY);
+    if (rawIndex) {
+      const parsed: unknown = JSON.parse(rawIndex);
+      if (Array.isArray(parsed)) {
+        for (const slot of parsed) {
+          if (typeof slot === 'string' && slot.length > 0) {
+            keys.add(`${PLAN_SLOT_KEY_PREFIX}${slot}`);
+          }
+        }
+      }
+    }
+  } catch {
+    // Isolate corrupt slot index JSON
+  }
+
+  return keys;
+}
+
+function readSingleV5Slot(storage: StorageLike, itemKey: string): SafeCashoutPlan | null {
+  try {
+    const raw = storage.getItem(itemKey);
+    if (!raw) return null;
+    const parsed = savedPlanV3Schema.safeParse(JSON.parse(raw));
+    return parsed.success ? parsed.data : null;
+  } catch {
+    return null;
+  }
+}
+
 /**
  * Reads the completion timestamp for a single cryptographic `probeReference` from memory tombstones,
- * its disjoint per-flow key (`takehome_completed_flow_v1:<probeReference>`), legacy blob, and all plan tiers.
+ * its disjoint per-flow key (`takehome_completed_flow_v1:<probeReference>`), v5 slot records,
+ * legacy blob, and all legacy plan tiers.
  */
 export function getCompletedFlowTimestamp(
   storage: StorageLike | null,
   probeReference: string,
   extraCompletedFlows?: CompletedFlowsMap,
+  hintSlot?: { routeKey: string; inputAmountAtomic: string },
 ): string | null {
   if (!probeReference) return null;
 
@@ -191,7 +284,15 @@ export function getCompletedFlowTimestamp(
     // Isolate storage read error
   }
 
-  // 2. Fallback scan of legacy blob + plan tiers (v2, v3, v3 map, v4 map)
+  // 2. O(1) lookup on hinted v5 slot (catches quota-failed tombstone stored inside v5 slot!)
+  if (hintSlot) {
+    const slotPlan = readSingleV5Slot(storage, buildPlanSlotItemKey(hintSlot.routeKey, hintSlot.inputAmountAtomic));
+    if (slotPlan && slotPlan.probeReference === probeReference && slotPlan.remainderCompletedAt !== null) {
+      return slotPlan.remainderCompletedAt;
+    }
+  }
+
+  // 3. Fallback scan of all tiers (v5 slots + legacy blob + v2/v3/v4)
   const fromTiers = loadCompletedFlowsFromStorage(storage);
   const matched = fromTiers[probeReference];
   return matched && matched.length > 0 ? matched : null;
@@ -199,8 +300,6 @@ export function getCompletedFlowTimestamp(
 
 /**
  * Enforces flow-level completion monotonicity using cryptographic `probeReference` tombstones.
- * If `probeReference` has ever been completed in memory, its disjoint per-flow key, or any storage tier,
- * stamps the plan completed so `isRemainderUnlocked` is strictly `false`.
  */
 export function applyCompletedTombstone(
   plan: SafeCashoutPlan | null,
@@ -240,15 +339,30 @@ export function applyCompletedTombstone(
 }
 
 /**
- * Collects completed flow tombstones (keyed by `probeReference`) from the read-only legacy blob key
- * and all storage plan tiers (v2, v3 single, v3 map, v4 map), each inside an isolated try/catch.
- * Note: disjoint per-flow keys (`takehome_completed_flow_v1:<probeReference>`) are additionally probed
- * in O(1) inside `applyCompletedTombstone` and `getCompletedFlowTimestamp`, so minimal `StorageLike`
- * implementations without key enumeration are 100% supported.
+ * Collects completed flow tombstones (keyed by `probeReference`) from disjoint per-flow keys (if enumerable),
+ * v5 per-slot keys, the read-only legacy blob key, and all legacy storage plan tiers (v2, v3 single, v3 map, v4 map).
  */
 export function loadCompletedFlowsFromStorage(storage: StorageLike | null): CompletedFlowsMap {
   const tombstones: CompletedFlowsMap = {};
   if (!storage) return tombstones;
+
+  // 0. Enumerate disjoint per-flow keys on real Storage implementations
+  try {
+    if (typeof storage.length === 'number' && typeof storage.key === 'function') {
+      for (let i = 0; i < storage.length; i += 1) {
+        const k = storage.key(i);
+        if (k && k.startsWith(COMPLETED_FLOW_KEY_PREFIX)) {
+          const probeRef = k.slice(COMPLETED_FLOW_KEY_PREFIX.length);
+          const ts = storage.getItem(k);
+          if (probeRef.length > 0 && ts && ts.length > 0) {
+            tombstones[probeRef] = ts;
+          }
+        }
+      }
+    }
+  } catch {
+    // Isolate storage enumeration errors
+  }
 
   // 1. Read-only migration of legacy blob tombstone store (only probeReference entries are ever looked up)
   try {
@@ -287,7 +401,7 @@ export function loadCompletedFlowsFromStorage(storage: StorageLike | null): Comp
     }
   }
 
-  // 3. Scan legacy v3 map and authoritative v4 map
+  // 3. Scan legacy v3 map and legacy v4 map
   for (const mapKey of [LEGACY_V3_MAP_KEY, STORAGE_MAP_KEY]) {
     try {
       const raw = storage.getItem(mapKey);
@@ -303,6 +417,14 @@ export function loadCompletedFlowsFromStorage(storage: StorageLike | null): Comp
       }
     } catch {
       // Isolate corrupt map JSON
+    }
+  }
+
+  // 4. Scan authoritative v5 per-slot keys
+  for (const itemKey of collectV5SlotItemKeys(storage)) {
+    const slotPlan = readSingleV5Slot(storage, itemKey);
+    if (slotPlan) {
+      recordCompletedFlow(tombstones, slotPlan);
     }
   }
 
@@ -335,6 +457,26 @@ function persistSingleFlowTombstone(
   }
 }
 
+function registerV5SlotInIndex(storage: StorageLike, slotKey: string): void {
+  try {
+    const slots = new Set<string>();
+    const raw = storage.getItem(PLAN_SLOT_INDEX_KEY);
+    if (raw) {
+      const parsed: unknown = JSON.parse(raw);
+      if (Array.isArray(parsed)) {
+        for (const item of parsed) {
+          if (typeof item === 'string' && item.length > 0) slots.add(item);
+        }
+      }
+    }
+    if (slots.has(slotKey)) return;
+    slots.add(slotKey);
+    storage.setItem(PLAN_SLOT_INDEX_KEY, JSON.stringify(Array.from(slots)));
+  } catch {
+    // Best-effort index for minimal StorageLike mocks; real localStorage enumerates keys directly
+  }
+}
+
 function mergeIntoPlanMap(
   map: Record<string, SafeCashoutPlan>,
   incoming: SafeCashoutPlan,
@@ -350,19 +492,14 @@ function mergeIntoPlanMap(
 /**
  * Legacy v3 stores (`takehome_safe_cashout_plan_v3` / `takehome_safe_cashout_plans_v3`) could hold
  * swap entries migrated by an older build that copied `totalSellAmountAtomic` into `inputAmountAtomic`.
- * Even if the original `v2` key was later overwritten or deleted, any legacy v3 swap entry where
- * `inputAmountAtomic === totalSellAmountAtomic` is unconditionally excluded from payable plans and
- * surfaced read-only instead. Clean v4 records live exclusively in `takehome_safe_cashout_plans_v4`.
  */
 function isSuspiciousLegacyV3Swap(entry: SafeCashoutPlan): boolean {
   return entry.requiresSwap && entry.inputAmountAtomic === entry.totalSellAmountAtomic;
 }
 
 /**
- * Loads all active payable plans with independent per-key try/catch isolation so one corrupt legacy entry
- * or unavailable storage can NEVER crash the UI or wipe out other routes.
- * Collects completed flow tombstones across ALL tiers + disjoint per-flow keys first so a completed flow
- * can NEVER resurrect as unlocked even when an intermediate tier holds a newer different flow.
+ * Loads all active payable plans across legacy tiers (v2 direct < v3 < v4) and authoritative v5 per-slot keys,
+ * enforcing flow-level completion tombstones collected across ALL tiers first.
  */
 export function loadPlansMapFromStorage(
   storage: StorageLike | null,
@@ -390,7 +527,6 @@ export function loadPlansMapFromStorage(
       }
       const v2 = savedPlanV2Schema.safeParse(legacyJson);
       if (v2.success && !v2.data.requiresSwap) {
-        // Safe exact migration: direct routes have inputAsset === sellAsset, so inputAmountAtomic === totalSellAmountAtomic
         const migrated: SafeCashoutPlan = {
           ...v2.data,
           inputAmountAtomic: v2.data.totalSellAmountAtomic,
@@ -399,7 +535,7 @@ export function loadPlansMapFromStorage(
         mergeIntoPlanMap(map, migrated, tombstones, storage);
       }
     } catch {
-      // Isolate corrupt legacy entry so valid keys are still loaded
+      // Isolate corrupt legacy entry
     }
   }
 
@@ -421,7 +557,7 @@ export function loadPlansMapFromStorage(
     // Isolate corrupt legacy v3 map JSON
   }
 
-  // 3. Merge current authoritative v4 plans map (tombstones prevent any completed flow from regressing!)
+  // 3. Merge read-only legacy v4 map
   try {
     const rawMap = storage.getItem(STORAGE_MAP_KEY);
     if (rawMap) {
@@ -436,10 +572,48 @@ export function loadPlansMapFromStorage(
       }
     }
   } catch {
-    // Isolate corrupt v4 map JSON
+    // Isolate corrupt legacy v4 map JSON
+  }
+
+  // 4. Merge authoritative disjoint v5 per-slot keys (discovered via native key enumeration, index, AND any legacy slot keys)
+  const v5ItemKeys = collectV5SlotItemKeys(storage);
+  for (const legacySlotKey of Object.keys(map)) {
+    v5ItemKeys.add(`${PLAN_SLOT_KEY_PREFIX}${legacySlotKey}`);
+  }
+  for (const itemKey of v5ItemKeys) {
+    const slotPlan = readSingleV5Slot(storage, itemKey);
+    if (slotPlan) {
+      mergeIntoPlanMap(map, slotPlan, tombstones, storage);
+    }
   }
 
   return map;
+}
+
+/**
+ * Directly loads the authoritative plan for ONE `(routeKey, inputAmountAtomic)` slot without requiring
+ * full key enumeration (O(1) direct read of `takehome_plan_v5:<slotKey>` merged with any legacy entry).
+ */
+export function loadPlanForSlot(
+  storage: StorageLike | null,
+  routeKey: string,
+  inputAmountAtomic: string,
+  extraCompletedFlows?: CompletedFlowsMap,
+): SafeCashoutPlan | null {
+  if (!storage) return null;
+  const slotKey = buildPlanStorageKey(routeKey, inputAmountAtomic);
+  const directV5 = readSingleV5Slot(storage, buildPlanSlotItemKey(routeKey, inputAmountAtomic));
+  const tombstones: CompletedFlowsMap = {
+    ...loadCompletedFlowsFromStorage(storage),
+    ...(extraCompletedFlows ?? {}),
+  };
+  if (directV5) {
+    recordCompletedFlow(tombstones, directV5);
+  }
+  const fromMap = loadPlansMapFromStorage(storage, tombstones)[slotKey] ?? null;
+  const stampedV5 = applyCompletedTombstone(directV5, tombstones, storage);
+  const stampedMap = applyCompletedTombstone(fromMap, tombstones, storage);
+  return selectPreferredPlan(stampedV5, stampedMap);
 }
 
 /**
@@ -452,7 +626,6 @@ export function loadLegacySwapPlanForRoute(
 ): LegacySwapPlanRecord | null {
   if (!storage) return null;
 
-  // 1. Check raw legacy v2 single key
   try {
     const legacyRaw = storage.getItem('takehome_safe_cashout_plan_v2');
     if (legacyRaw) {
@@ -468,7 +641,6 @@ export function loadLegacySwapPlanForRoute(
     // Isolate corrupt v2 entry
   }
 
-  // 2. Check legacy v3 single key for quarantined suspicious swap copy
   try {
     const legacyV3Raw = storage.getItem('takehome_safe_cashout_plan_v3');
     if (legacyV3Raw) {
@@ -481,7 +653,6 @@ export function loadLegacySwapPlanForRoute(
     // Isolate corrupt v3 single entry
   }
 
-  // 3. Check legacy v3 map for quarantined suspicious swap copy
   try {
     const rawV3Map = storage.getItem(LEGACY_V3_MAP_KEY);
     if (rawV3Map) {
@@ -503,58 +674,68 @@ export function loadLegacySwapPlanForRoute(
 }
 
 /**
- * Persists `plan` into the v4 map ONLY (never cloning untouched v3 routes as stale copies into v4!),
- * while durably flushing disjoint per-flow tombstones (`takehome_completed_flow_v1:<probeReference>`).
- * Hard quota-recovery invariant: if the target v4 slot currently holds a completed flow from another
- * `probeReference`, its per-flow tombstone MUST be durably written and read back BEFORE the v4 slot is
- * allowed to be overwritten by a different flow; otherwise the completed v4 record is preserved intact.
- * Returns the effective plan (stamped completed if a tombstone matched).
+ * Persists `plan` ONLY to its own disjoint per-slot key (`takehome_plan_v5:<routeKey>::<inputAmountAtomic>`)
+ * and disjoint per-flow tombstone (`takehome_completed_flow_v1:<probeReference>`).
+ * - Never reads/rewrites a shared multi-route map, so concurrent tabs working on different routes
+ *   can NEVER overwrite each other's completion state even when tombstone writes hit quota.
+ * - Preserves on-chain verification fields (`probeSignature`, `probeSlot`, `probeCheckedAt`) across
+ *   same-flow merges so stale tabs syncing completion never erase audit data.
+ * - Refuses to overwrite an existing completed flow at the same slot with a different flow unless
+ *   its disjoint tombstone is durably written and read back first.
  */
 export function savePlanToStorage(
   storage: StorageLike | null,
   plan: SafeCashoutPlan,
   extraCompletedFlows?: CompletedFlowsMap,
 ): SafeCashoutPlan {
+  const slotKey = buildPlanStorageKey(plan.routeKey, plan.inputAmountAtomic);
+  const slotItemKey = buildPlanSlotItemKey(plan.routeKey, plan.inputAmountAtomic);
   const tombstones: CompletedFlowsMap = {
     ...loadCompletedFlowsFromStorage(storage),
     ...(extraCompletedFlows ?? {}),
   };
+
+  const existingV5 = storage ? readSingleV5Slot(storage, slotItemKey) : null;
+  if (existingV5) {
+    recordCompletedFlow(tombstones, existingV5);
+  }
+
   const effectivePlan = applyCompletedTombstone(plan, tombstones, storage) ?? plan;
   recordCompletedFlow(tombstones, effectivePlan);
 
   if (!storage) return effectivePlan;
 
-  // Flush any pending per-flow tombstones (recovers from earlier QuotaExceededError as soon as space frees up!)
+  // Flush disjoint per-flow tombstones (recovers immediately when quota frees up)
   for (const [probeRef, completedAt] of Object.entries(tombstones)) {
     persistSingleFlowTombstone(storage, probeRef, completedAt);
   }
 
-  const v4Map: Record<string, SafeCashoutPlan> = {};
-  try {
-    const rawV4 = storage.getItem(STORAGE_MAP_KEY);
-    if (rawV4) {
-      const parsedObj: unknown = JSON.parse(rawV4);
-      if (parsedObj && typeof parsedObj === 'object' && !Array.isArray(parsedObj)) {
-        for (const val of Object.values(parsedObj as Record<string, unknown>)) {
-          const parsed = savedPlanV3Schema.safeParse(val);
+  // Check existing authoritative record for THIS slot only (plus legacy v4 if v5 not yet created)
+  let existingAtSlot: SafeCashoutPlan | null = applyCompletedTombstone(existingV5, tombstones, storage);
+  if (!existingAtSlot) {
+    try {
+      const rawV4 = storage.getItem(STORAGE_MAP_KEY);
+      if (rawV4) {
+        const parsedObj: unknown = JSON.parse(rawV4);
+        if (parsedObj && typeof parsedObj === 'object' && !Array.isArray(parsedObj)) {
+          const parsed = savedPlanV3Schema.safeParse((parsedObj as Record<string, unknown>)[slotKey]);
           if (parsed.success) {
-            mergeIntoPlanMap(v4Map, parsed.data, tombstones, storage);
+            existingAtSlot = applyCompletedTombstone(parsed.data, tombstones, storage);
           }
         }
       }
+    } catch {
+      // Isolate corrupt legacy v4 JSON
     }
-  } catch {
-    // Isolate corrupt existing v4 JSON
   }
 
-  const targetKey = buildPlanStorageKey(effectivePlan.routeKey, effectivePlan.inputAmountAtomic);
-  const existingAtSlot = v4Map[targetKey] ?? null;
+  // Quota-recovery hard invariant: never replace a completed slot with a different flow until its
+  // disjoint per-flow tombstone is verified persisted on disk!
   if (
     existingAtSlot &&
     existingAtSlot.remainderCompletedAt !== null &&
     existingAtSlot.probeReference !== effectivePlan.probeReference
   ) {
-    // Never overwrite the only durable completion record on disk until its disjoint tombstone is verified written!
     const tombstoneDurable = persistSingleFlowTombstone(
       storage,
       existingAtSlot.probeReference,
@@ -565,12 +746,14 @@ export function savePlanToStorage(
     }
   }
 
-  mergeIntoPlanMap(v4Map, effectivePlan, tombstones, storage);
+  const finalSlotPlan = selectPreferredPlan(effectivePlan, existingAtSlot) ?? effectivePlan;
   try {
-    storage.setItem(STORAGE_MAP_KEY, JSON.stringify(v4Map));
+    storage.setItem(slotItemKey, JSON.stringify(finalSlotPlan));
+    registerV5SlotInIndex(storage, slotKey);
   } catch {
     // Ignore storage quota / security errors
   }
 
-  return effectivePlan;
+  // Return the caller's own effective flow (enriched if same-flow as disk) rather than a different tab's unrelated flow
+  return finalSlotPlan.probeReference === effectivePlan.probeReference ? finalSlotPlan : effectivePlan;
 }
