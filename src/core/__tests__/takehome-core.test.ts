@@ -1745,5 +1745,129 @@ describe('TakeHome R4 regression suite — plan storage, quote matching, shared 
     expect(loadPlanForSlot(fourEntryStorage, swapRoute.routeKey, '3000000000')?.remainderCompletedAt).toBe(
       '2026-12-07T03:02:00.000Z',
     );
+
+    // R16 High #1: Even if a concurrent worker overwrites primary `takehome_fact_proof_v1:<ref>`, global receipt,
+    // AND `done_plan_v6` with a later `probeCheckedAt` (11:05), time-sharded proof subkeys MUST preserve 11:01!
+    const shardRaw: Record<string, string> = {};
+    const shardStorage = createMemoryStorage(shardRaw);
+    const done1101 = markRemainderCompleted(
+      attestExchangeCreditReceived(
+        applyOnChainProbeResult(
+          { ...auditBase, swapCompleted: true },
+          {
+            status: 'ONCHAIN_VERIFIED_AWAITING_CREDIT',
+            signature: auditWithRemSig.probeSignature,
+            slot: 310_000_088,
+            detail: 'Early check 11:01',
+            checkedAt: '2026-12-07T11:01:00.000Z',
+          },
+        ),
+        '2026-12-07T11:02:00.000Z',
+      ),
+      auditWithRemSig.remainderSentSignature,
+      '2026-12-07T11:03:00.000Z',
+    );
+    const done1105 = markRemainderCompleted(
+      attestExchangeCreditReceived(
+        applyOnChainProbeResult(
+          { ...auditBase, swapCompleted: true },
+          {
+            status: 'ONCHAIN_VERIFIED_AWAITING_CREDIT',
+            signature: auditWithRemSig.probeSignature,
+            slot: 310_000_088,
+            detail: 'Late check 11:05',
+            checkedAt: '2026-12-07T11:05:00.000Z',
+          },
+        ),
+        '2026-12-07T11:06:00.000Z',
+      ),
+      null,
+      '2026-12-07T11:07:00.000Z',
+    );
+    savePlanToStorage(shardStorage, done1101);
+    // Simulate Worker 2 clobbering the primary fact key, global receipt, and done slot key directly after reading stale null
+    shardStorage.store[`takehome_fact_proof_v1:${auditBase.probeReference}`] = JSON.stringify({
+      probeSignature: done1105.probeSignature,
+      probeSlot: done1105.probeSlot,
+      probeCheckedAt: '2026-12-07T11:05:00.000Z',
+      probeDetail: 'Late check 11:05',
+    });
+    shardStorage.store[`takehome_completed_plan_v1:${auditBase.probeReference}`] = JSON.stringify(done1105);
+    shardStorage.store[buildDonePlanSlotKey(swapRoute.routeKey, '3000000000', auditBase.probeReference)] =
+      JSON.stringify(done1105);
+    const recoveredShard = loadCompletedPlanByRef(shardStorage, auditBase.probeReference)!;
+    expect(recoveredShard.probeCheckedAt).toBe('2026-12-07T11:01:00.000Z');
+    expect(recoveredShard.creditAttestedAt).toBe('2026-12-07T11:02:00.000Z');
+    expect(recoveredShard.remainderCompletedAt).toBe('2026-12-07T11:03:00.000Z');
+    expect(recoveredShard.remainderSentSignature).toBe(auditWithRemSig.remainderSentSignature);
+
+    // R16 Medium #1: Saving a bare-tombstone-stamped unverified snapshot (`11:04`) MUST NOT persist `11:04` as a
+    // real attestation fact; later saving a real verified attestation (`11:07`) MUST yield `creditAttestedAt === 11:07`!
+    const bareThenRealStorage = createMemoryStorage({
+      [`takehome_completed_flow_v1:${auditBase.probeReference}`]: '2026-12-07T11:04:00.000Z',
+    });
+    const stampedUnverified = applyCompletedTombstone(auditBase, {}, bareThenRealStorage)!;
+    savePlanToStorage(bareThenRealStorage, stampedUnverified);
+    savePlanToStorage(bareThenRealStorage, completedAt1108);
+    expect(loadCompletedPlanByRef(bareThenRealStorage, auditBase.probeReference)?.creditAttestedAt).toBe(
+      '2026-12-07T11:07:00.000Z',
+    );
+
+    // R16 Medium #2: Saving `11:10` first, then applying & saving an incoming completed snapshot with `11:08`
+    // MUST return AND persist `11:08`!
+    const lateThenEarlyStorage = createMemoryStorage();
+    const completedAt1110 = { ...completedAt1108, remainderCompletedAt: '2026-12-07T11:10:00.000Z' };
+    savePlanToStorage(lateThenEarlyStorage, completedAt1110);
+    const applied1108 = applyCompletedTombstone(completedAt1108, {}, lateThenEarlyStorage)!;
+    expect(applied1108.remainderCompletedAt).toBe('2026-12-07T11:08:00.000Z');
+    const saved1108 = savePlanToStorage(lateThenEarlyStorage, applied1108);
+    expect(saved1108.remainderCompletedAt).toBe('2026-12-07T11:08:00.000Z');
+    expect(loadCompletedPlanByRef(lateThenEarlyStorage, auditBase.probeReference)?.remainderCompletedAt).toBe(
+      '2026-12-07T11:08:00.000Z',
+    );
+
+    // R16 Medium #3: When BOTH global completion keys hit quota so ONLY `done_plan_v6` exists on disk,
+    // ref-only `getCompletedFlowTimestamp` and `loadCompletedPlanByRef` (without `hintSlot`) MUST STILL return `11:08`!
+    const doneOnlyRaw: Record<string, string> = {};
+    const doneOnlyQuotaStorage: StorageLike = {
+      getItem: (k: string) => (k in doneOnlyRaw ? doneOnlyRaw[k]! : null),
+      setItem: (k: string, v: string) => {
+        if (
+          k.startsWith('takehome_completed_flow_v1:') ||
+          k.startsWith('takehome_completed_plan_v1:') ||
+          k.startsWith('takehome_fact_done_ts_v1:')
+        ) {
+          throw new Error('QuotaExceededError');
+        }
+        doneOnlyRaw[k] = v;
+      },
+    };
+    savePlanToStorage(doneOnlyQuotaStorage, completedAt1108);
+    expect(getCompletedFlowTimestamp(doneOnlyQuotaStorage, auditBase.probeReference)).toBe('2026-12-07T11:08:00.000Z');
+    expect(loadCompletedPlanByRef(doneOnlyQuotaStorage, auditBase.probeReference)?.remainderCompletedAt).toBe(
+      '2026-12-07T11:08:00.000Z',
+    );
+
+    // R16 Medium #4: Flow A completes at `11:08`, Flow B starts at `11:20`, then stale tab submits uncompleted draft
+    // of Flow A with `updatedAt: 11:30` -> active slot on reload MUST stay Flow B (not revert to completed Flow A)!
+    const pointerStealStorage = createMemoryStorage();
+    savePlanToStorage(pointerStealStorage, { ...completedAt1108, updatedAt: '2026-12-07T11:08:00.000Z' });
+    savePlanToStorage(pointerStealStorage, { ...flowBWalkthrough, updatedAt: '2026-12-07T11:20:00.000Z' });
+    savePlanToStorage(pointerStealStorage, { ...auditBase, updatedAt: '2026-12-07T11:30:00.000Z' });
+    expect(loadPlanForSlot(pointerStealStorage, swapRoute.routeKey, '3000000000')?.probeReference).toBe(
+      flowBWalkthrough.probeReference,
+    );
+    expect(
+      loadPlansMapFromStorage(pointerStealStorage)[buildPlanStorageKey(swapRoute.routeKey, '3000000000')]
+        ?.probeReference,
+    ).toBe(flowBWalkthrough.probeReference);
+
+    // R16 Low #1: 2-method `StorageLike` adapter with bare v5 shorthand entry in `takehome_plan_v5_index`
+    const shorthandSlot = buildPlanStorageKey(swapRoute.routeKey, '3000000000');
+    const twoMethodShorthandStorage = createMemoryStorage({
+      takehome_plan_v5_index: JSON.stringify([shorthandSlot]),
+      [`takehome_plan_v5:${shorthandSlot}`]: JSON.stringify(v3SwapUnlocked),
+    });
+    expect(loadPlansMapFromStorage(twoMethodShorthandStorage)[shorthandSlot]?.planId).toBe(v3SwapUnlocked.planId);
   });
 });

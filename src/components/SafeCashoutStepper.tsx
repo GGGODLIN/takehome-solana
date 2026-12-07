@@ -34,6 +34,7 @@ import {
   isRemainderUnlocked,
   isValidSolanaAddress,
   loadLegacySwapPlanForRoute,
+  loadPlanForReference,
   loadPlanForSlot,
   markRemainderCompleted,
   parseDecimalToAtomic,
@@ -177,16 +178,25 @@ export function SafeCashoutStepper({
         routeKey: target.routeKey,
         inputAmountAtomic: target.inputAmountAtomic,
       });
-      const diskSlot = loadPlanForSlot(storage, target.routeKey, target.inputAmountAtomic, completedFlowsRef.current);
+      // Query THIS exact `probeReference` directly so even if another tab already switched the slot's
+      // active pointer to a newer flow B, Flow A's own AMBIGUOUS lock or completion is still enforced!
+      const diskRefPlan = loadPlanForReference(
+        storage,
+        target.routeKey,
+        target.inputAmountAtomic,
+        target.probeReference,
+        completedFlowsRef.current,
+      );
 
       if (!completedAt) {
-        // Also propagate cross-tab fail-closed AMBIGUOUS locks immediately
-        if (diskSlot && diskSlot.probeReference === target.probeReference && diskSlot.probeStatus === 'AMBIGUOUS') {
-          const key = buildPlanStorageKey(diskSlot.routeKey, diskSlot.inputAmountAtomic);
-          memoryPlansRef.current[key] = diskSlot;
+        if (diskRefPlan && diskRefPlan.probeStatus === 'AMBIGUOUS') {
+          const key = buildPlanStorageKey(diskRefPlan.routeKey, diskRefPlan.inputAmountAtomic);
+          if (memoryPlansRef.current[key]?.probeReference === diskRefPlan.probeReference) {
+            memoryPlansRef.current[key] = diskRefPlan;
+          }
           setPlan((prev) =>
-            prev && prev.probeReference === diskSlot.probeReference && prev.remainderCompletedAt === null
-              ? diskSlot
+            prev && prev.probeReference === diskRefPlan.probeReference && prev.remainderCompletedAt === null
+              ? diskRefPlan
               : prev,
           );
           return true;
@@ -200,13 +210,16 @@ export function SafeCashoutStepper({
       };
       const stampedLocal = applyCompletedTombstone(target, tombstones, storage);
       const richCompleted =
-        diskSlot && diskSlot.probeReference === target.probeReference
-          ? selectPreferredPlan(diskSlot, stampedLocal)
+        diskRefPlan && diskRefPlan.probeReference === target.probeReference
+          ? selectPreferredPlan(diskRefPlan, stampedLocal)
           : stampedLocal;
       if (!richCompleted || richCompleted.remainderCompletedAt === null) return false;
       recordCompletedFlow(completedFlowsRef.current, richCompleted);
       const key = buildPlanStorageKey(richCompleted.routeKey, richCompleted.inputAmountAtomic);
-      memoryPlansRef.current[key] = selectPreferredPlan(richCompleted, memoryPlansRef.current[key] ?? null) ?? richCompleted;
+      if (!memoryPlansRef.current[key] || memoryPlansRef.current[key]?.probeReference === richCompleted.probeReference) {
+        memoryPlansRef.current[key] =
+          selectPreferredPlan(richCompleted, memoryPlansRef.current[key] ?? null) ?? richCompleted;
+      }
       setPlan((prev) =>
         prev && prev.probeReference === richCompleted.probeReference && prev.remainderCompletedAt === null
           ? richCompleted
@@ -318,11 +331,11 @@ export function SafeCashoutStepper({
   // Verify in render that `plan` strictly matches BOTH the current route AND exact inputAmountAtomic
   const planMatchesRoute = doesPlanMatchQuote(plan, route, inputAmountAtomic, estimatedSellAtomic);
 
-  // Persist crash-resumable state per (routeKey, inputAmountAtomic) and enforce flow-level completion tombstones
+  // Persist crash-resumable state per (routeKey, inputAmountAtomic) and enforce flow-level completion / AMBIGUOUS locks
   useEffect(() => {
     if (!plan || !planMatchesRoute) return;
-    recordCompletedFlow(completedFlowsRef.current, plan);
     const storage = getSafeLocalStorage();
+    // Do NOT record `plan` into `completedFlowsRef` before `savePlanToStorage` verifies cross-tab AMBIGUOUS locks!
     const effective = savePlanToStorage(storage, plan, completedFlowsRef.current);
     recordCompletedFlow(completedFlowsRef.current, effective);
     const key = buildPlanStorageKey(effective.routeKey, effective.inputAmountAtomic);
@@ -677,7 +690,13 @@ export function SafeCashoutStepper({
         routeKey: prev.routeKey,
         inputAmountAtomic: prev.inputAmountAtomic,
       });
-      const diskSlot = loadPlanForSlot(storage, prev.routeKey, prev.inputAmountAtomic, completedFlowsRef.current);
+      const diskRefPlan = loadPlanForReference(
+        storage,
+        prev.routeKey,
+        prev.inputAmountAtomic,
+        prev.probeReference,
+        completedFlowsRef.current,
+      );
       if (completedAt) {
         const tombstones: CompletedFlowsMap = {
           ...completedFlowsRef.current,
@@ -685,17 +704,15 @@ export function SafeCashoutStepper({
         };
         const stamped = applyCompletedTombstone(prev, tombstones, storage);
         const rich =
-          diskSlot && diskSlot.probeReference === prev.probeReference
-            ? selectPreferredPlan(diskSlot, stamped)
+          diskRefPlan && diskRefPlan.probeReference === prev.probeReference
+            ? selectPreferredPlan(diskRefPlan, stamped)
             : stamped;
         if (rich && rich.remainderCompletedAt !== null) {
           return rich;
         }
       }
-      // Verify latest cross-tab probe state before attesting: if another tab recorded fail-closed AMBIGUOUS
-      // (or MISMATCH), refuse attestation and adopt the newer disk state!
-      if (diskSlot && diskSlot.probeReference === prev.probeReference) {
-        const latestSameFlow = selectPreferredPlan(diskSlot, prev);
+      if (diskRefPlan && diskRefPlan.probeReference === prev.probeReference) {
+        const latestSameFlow = selectPreferredPlan(diskRefPlan, prev);
         if (latestSameFlow && latestSameFlow.probeStatus !== 'ONCHAIN_VERIFIED_AWAITING_CREDIT') {
           return latestSameFlow;
         }
@@ -711,6 +728,20 @@ export function SafeCashoutStepper({
   const handleMarkRemainderDone = () => {
     setPlan((prev) => {
       if (!prev) return prev;
+      const storage = getSafeLocalStorage();
+      const diskRefPlan = loadPlanForReference(
+        storage,
+        prev.routeKey,
+        prev.inputAmountAtomic,
+        prev.probeReference,
+        completedFlowsRef.current,
+      );
+      if (diskRefPlan && diskRefPlan.remainderCompletedAt !== null) {
+        return diskRefPlan;
+      }
+      if (diskRefPlan && diskRefPlan.probeStatus === 'AMBIGUOUS') {
+        return diskRefPlan;
+      }
       try {
         return markRemainderCompleted(
           prev,

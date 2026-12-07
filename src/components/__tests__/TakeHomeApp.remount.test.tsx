@@ -10,6 +10,7 @@ import {
   createSafeCashoutPlan,
   evaluateCashoutRoutes,
   LEGACY_V3_MAP_KEY,
+  loadPlanForReference,
   loadPlanForSlot,
   markRemainderCompleted,
   savePlanToStorage,
@@ -663,5 +664,125 @@ describe('TakeHomeApp + SafeCashoutStepper route-switch remount & tombstone regr
     expect(container.querySelectorAll('a[href^="solana:"]').length).toBe(0);
     expect(container.textContent).toContain('2 duplicate transfers matched reference');
     expect(loadPlanForSlot(window.localStorage, okxRoute.routeKey, '500000000')?.probeStatus).toBe('AMBIGUOUS');
+  });
+
+  it('closes Step 2 Open Wallet link and blocks clicks on Flow A even after another tab locked A as AMBIGUOUS and started Flow B', async () => {
+    const receipt = buildFixtureReceipt();
+    const okxRoute = receipt.rankedRoutes.find((r) => r.exchangeId === 'okex')!;
+
+    // Tab 2 mounts showing Step 2 Open Wallet link for Flow A
+    const step2FlowA = createSafeCashoutPlan({
+      planId: 'plan-r16-amb-then-b',
+      mode: 'real',
+      route: okxRoute,
+      inputAmount: 500,
+      swapAmountConfirmedByUser: true,
+      totalSellAmount: 500,
+      depositAddress: DEPOSIT_ADDR,
+      probeReference: PROBE_REF_A,
+      remainderReference: REM_REF_A,
+      nowIso: '2026-12-07T11:50:00.000Z',
+    });
+    savePlanToStorage(window.localStorage, step2FlowA);
+
+    await act(async () => {
+      root.render(React.createElement(TakeHomeApp, { initialReceipt: receipt }));
+    });
+    const openWalletLink = container.querySelector<HTMLAnchorElement>('a[href^="solana:"]');
+    expect(openWalletLink).not.toBeNull();
+
+    // Tab 1 marks Flow A as AMBIGUOUS, and THEN starts a brand-new Flow B in the same slot!
+    const ambFlowA = applyOnChainProbeResult(step2FlowA, {
+      status: 'AMBIGUOUS',
+      signature: null,
+      slot: null,
+      detail: 'Duplicate probe transfers detected for Flow A.',
+      checkedAt: '2026-12-07T11:51:00.000Z',
+    });
+    savePlanToStorage(window.localStorage, ambFlowA);
+    const flowB = createSafeCashoutPlan({
+      planId: 'plan-r16-flow-b',
+      mode: 'simulated_walkthrough',
+      route: okxRoute,
+      inputAmount: 500,
+      swapAmountConfirmedByUser: true,
+      totalSellAmount: 500,
+      depositAddress: DEPOSIT_ADDR,
+      probeReference: PROBE_REF_B,
+      remainderReference: REM_REF_B,
+      nowIso: '2026-12-07T11:52:00.000Z',
+    });
+    savePlanToStorage(window.localStorage, flowB);
+
+    // Even before StorageEvent, clicking Open Wallet on Tab 2 MUST be prevented and immediately lock Flow A!
+    const clickEv = new MouseEvent('click', { bubbles: true, cancelable: true });
+    await act(async () => {
+      openWalletLink!.dispatchEvent(clickEv);
+    });
+    expect(clickEv.defaultPrevented).toBe(true);
+    expect(container.querySelectorAll('a[href^="solana:"]').length).toBe(0);
+    expect(container.textContent).toContain('Duplicate probe transfers detected for Flow A.');
+  });
+
+  it('prevents an already-unlocked stale Tab 2 from marking an AMBIGUOUS-locked flow as completed', async () => {
+    const receipt = buildFixtureReceipt();
+    const okxRoute = receipt.rankedRoutes.find((r) => r.exchangeId === 'okex')!;
+
+    const unlockedFlowA = attestExchangeCreditReceived(
+      applyOnChainProbeResult(
+        createSafeCashoutPlan({
+          planId: 'plan-r16-amb-no-complete',
+          mode: 'real',
+          route: okxRoute,
+          inputAmount: 500,
+          swapAmountConfirmedByUser: true,
+          totalSellAmount: 500,
+          depositAddress: DEPOSIT_ADDR,
+          probeReference: PROBE_REF_A,
+          remainderReference: REM_REF_A,
+          nowIso: '2026-12-07T11:50:00.000Z',
+        }),
+        {
+          status: 'ONCHAIN_VERIFIED_AWAITING_CREDIT',
+          signature: 'SigR1631111111111111111111111111111111111111111111111111111111111111111111111111111111',
+          slot: 310_000_066,
+          detail: 'Single match',
+          checkedAt: '2026-12-07T11:51:00.000Z',
+        },
+      ),
+      '2026-12-07T11:52:00.000Z',
+    );
+    savePlanToStorage(window.localStorage, unlockedFlowA);
+
+    await act(async () => {
+      root.render(React.createElement(TakeHomeApp, { initialReceipt: receipt }));
+    });
+    expect(container.querySelectorAll('a[href^="solana:"]').length).toBe(1);
+
+    // Another tab discovers duplicate transfers on Flow A and persists AMBIGUOUS before Tab 2 receives StorageEvent
+    const ambLock: typeof unlockedFlowA = {
+      ...unlockedFlowA,
+      probeStatus: 'AMBIGUOUS',
+      probeSignature: null,
+      probeSlot: null,
+      creditAttestedAt: null,
+      probeCheckedAt: '2026-12-07T11:53:00.000Z',
+      probeDetail: 'Duplicate transfers locked Flow A fail-closed.',
+      updatedAt: '2026-12-07T11:53:00.000Z',
+    };
+    savePlanToStorage(window.localStorage, ambLock);
+
+    // Stale Tab 2 clicks "Mark Bank Withdrawal Initiated" before StorageEvent arrives
+    await act(async () => {
+      findButtonByText(container, 'Mark Bank Withdrawal Initiated').click();
+    });
+
+    // Flow A MUST stay AMBIGUOUS (NOT completed!) on disk and in UI!
+    expect(container.textContent).not.toContain('Cashout Checklist Complete');
+    expect(container.textContent).toContain('Duplicate transfers locked Flow A fail-closed.');
+    expect(container.querySelectorAll('a[href^="solana:"]').length).toBe(0);
+    const refState = loadPlanForReference(window.localStorage, okxRoute.routeKey, '500000000', PROBE_REF_A);
+    expect(refState?.probeStatus).toBe('AMBIGUOUS');
+    expect(refState?.remainderCompletedAt).toBeNull();
   });
 });
