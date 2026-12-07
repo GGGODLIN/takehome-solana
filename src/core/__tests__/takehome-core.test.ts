@@ -16,6 +16,7 @@ import {
   isRemainderUnlocked,
   isValidSolanaAddress,
   LEGACY_V3_MAP_KEY,
+  loadCompletedPlanByRef,
   loadLegacySwapPlanForRoute,
   loadPlanForSlot,
   loadPlansMapFromStorage,
@@ -1151,8 +1152,12 @@ describe('TakeHome R4 regression suite — plan storage, quote matching, shared 
     const reloadedCrossTab = loadPlansMapFromStorage(crossTabStorage)[
       buildPlanStorageKey(swapRoute.routeKey, '3000000000')
     ]!;
-    expect(reloadedCrossTab.remainderCompletedAt).toBe('2026-12-07T03:10:00.000Z');
+    // Stale Tab 2 MUST NOT unlock flow A OR clobber Tab 1's newer active Walkthrough B; flow A stays completed in its immutable receipt!
+    expect(reloadedCrossTab.probeReference).toBe(flowBWalkthrough.probeReference);
     expect(isRemainderUnlocked(reloadedCrossTab)).toBe(false);
+    expect(loadCompletedPlanByRef(crossTabStorage, flowACompleted.probeReference)?.remainderCompletedAt).toBe(
+      '2026-12-07T03:10:00.000Z',
+    );
 
     // R11 #2 (Quota recovery + refusal to erase un-tombstoned v4 completion):
     // Step A: tombstone write fails due to quota while v4 write succeeds (only v4 holds completion).
@@ -1161,7 +1166,10 @@ describe('TakeHome R4 regression suite — plan storage, quote matching, shared 
     const flakyQuotaStorage: StorageLike = {
       getItem: (k: string) => (k in rawQuotaStore ? rawQuotaStore[k]! : null),
       setItem: (k: string, v: string) => {
-        if (failTombstoneWrites && k.startsWith('takehome_completed_flow_v1:')) {
+        if (
+          failTombstoneWrites &&
+          (k.startsWith('takehome_completed_flow_v1:') || k.startsWith('takehome_completed_plan_v1:'))
+        ) {
           throw new Error('QuotaExceededError');
         }
         rawQuotaStore[k] = v;
@@ -1281,5 +1289,115 @@ describe('TakeHome R4 regression suite — plan storage, quote matching, shared 
     const reloadedRouteA = loadPlanForSlot(disjointQuotaStorage, swapRoute.routeKey, '3000000000');
     expect(reloadedRouteA?.remainderCompletedAt).toBe('2026-12-07T03:10:00.000Z');
     expect(isRemainderUnlocked(reloadedRouteA!)).toBe(false);
+
+    // R13 #1 (Independent immutable completion receipt survives same-slot stale overwrites when 24B tombstone hits quota):
+    const receiptStore: Record<string, string> = {};
+    const receiptOnlyQuotaStorage: StorageLike = {
+      getItem: (k: string) => (k in receiptStore ? receiptStore[k]! : null),
+      setItem: (k: string, v: string) => {
+        if (k === `takehome_completed_flow_v1:${flowACompleted.probeReference}`) {
+          throw new Error('QuotaExceededError');
+        }
+        receiptStore[k] = v;
+      },
+      get length() {
+        return Object.keys(receiptStore).length;
+      },
+      key: (i: number) => Object.keys(receiptStore)[i] ?? null,
+    };
+    savePlanToStorage(receiptOnlyQuotaStorage, flowACompleted);
+    // Simulate an interleaved stale Tab 2 directly overwriting the mutable v5 slot with unlocked flow A
+    receiptStore[buildPlanSlotItemKey(swapRoute.routeKey, '3000000000')] = JSON.stringify(flowAUnlockedLater);
+    const recoveredFromReceipt = loadPlanForSlot(receiptOnlyQuotaStorage, swapRoute.routeKey, '3000000000');
+    expect(recoveredFromReceipt?.remainderCompletedAt).toBe('2026-12-07T03:10:00.000Z');
+    expect(isRemainderUnlocked(recoveredFromReceipt!)).toBe(false);
+
+    // R13 #2 (Atomic proof tuple + earliest creditAttestedAt preserved when stale Step 2 RPC_UNAVAILABLE snapshot merges):
+    const auditStorage = createMemoryStorage();
+    const auditBase = createSafeCashoutPlan({
+      planId: 'plan-audit-tuple',
+      mode: 'real',
+      route: swapRoute,
+      inputAmount: 3,
+      swapAmountConfirmedByUser: true,
+      totalSellAmount: 300,
+      depositAddress: DEPOSIT_ADDR,
+      probeReference: '9xQeWvG816bUx9EPjHmaT23yvVM2ZWbrrpZb9PusVFin',
+      remainderReference: '7xKXtg2CW87d97TXJSDpbD5jBkheTqA83TZRuJosgAsU',
+      nowIso: '2026-12-07T11:50:00.000Z',
+    });
+    const auditCompleted = markRemainderCompleted(
+      attestExchangeCreditReceived(
+        applyOnChainProbeResult(
+          { ...auditBase, swapCompleted: true },
+          {
+            status: 'ONCHAIN_VERIFIED_AWAITING_CREDIT',
+            signature: 'SigAuditTuple1111111111111111111111111111111111111111111111111111111111111111111111111',
+            slot: 310_000_077,
+            detail: 'Verified on Solana mainnet.',
+            checkedAt: '2026-12-07T11:50:01.000Z',
+          },
+        ),
+        '2026-12-07T11:50:02.000Z',
+      ),
+      null,
+      '2026-12-07T11:50:03.000Z',
+    );
+    savePlanToStorage(auditStorage, auditCompleted);
+    const staleRpcUnavailable = applyOnChainProbeResult(
+      { ...auditBase, swapCompleted: true },
+      {
+        status: 'RPC_UNAVAILABLE',
+        signature: null,
+        slot: null,
+        detail: 'Temporary RPC timeout.',
+        checkedAt: '2026-12-07T11:50:04.000Z',
+      },
+    );
+    const mergedAudit = savePlanToStorage(auditStorage, staleRpcUnavailable);
+    expect(mergedAudit.creditAttestedAt).toBe('2026-12-07T11:50:02.000Z');
+    expect(mergedAudit.remainderCompletedAt).toBe('2026-12-07T11:50:03.000Z');
+    expect(mergedAudit.probeSignature).toBe(auditCompleted.probeSignature);
+    expect(mergedAudit.probeSlot).toBe(310_000_077);
+    expect(mergedAudit.probeCheckedAt).toBe('2026-12-07T11:50:01.000Z');
+
+    // R13 #3 (Strict single-slot isolation: savePlanToStorage(B) and loadPlanForSlot(B) NEVER touch route A or shared index):
+    const isoRaw: Record<string, string> = {};
+    const readLog: string[] = [];
+    const writeLog: string[] = [];
+    let keyEnumCalls = 0;
+    const isoStorage: StorageLike = {
+      getItem: (k: string) => {
+        readLog.push(k);
+        return k in isoRaw ? isoRaw[k]! : null;
+      },
+      setItem: (k: string, v: string) => {
+        writeLog.push(k);
+        isoRaw[k] = v;
+      },
+      get length() {
+        return Object.keys(isoRaw).length;
+      },
+      key: (i: number) => {
+        keyEnumCalls += 1;
+        return Object.keys(isoRaw)[i] ?? null;
+      },
+    };
+    savePlanToStorage(isoStorage, flowACompleted);
+    readLog.length = 0;
+    writeLog.length = 0;
+    keyEnumCalls = 0;
+
+    const routeASlotKey = buildPlanSlotItemKey(swapRoute.routeKey, '3000000000');
+    const routeAFlowKey = `takehome_completed_flow_v1:${flowACompleted.probeReference}`;
+    savePlanToStorage(isoStorage, krakenLegacyUnlocked);
+    loadPlanForSlot(isoStorage, 'kraken_usdc_eur', '500000000');
+
+    expect(keyEnumCalls).toBe(0);
+    expect(readLog).not.toContain(routeASlotKey);
+    expect(readLog).not.toContain(routeAFlowKey);
+    expect(writeLog).not.toContain(routeASlotKey);
+    expect(writeLog).not.toContain(routeAFlowKey);
+    expect(writeLog).not.toContain('takehome_plan_v5_index');
   });
 });

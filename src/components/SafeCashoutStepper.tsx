@@ -33,7 +33,6 @@ import {
   getCompletedFlowTimestamp,
   isRemainderUnlocked,
   isValidSolanaAddress,
-  loadCompletedFlowsFromStorage,
   loadLegacySwapPlanForRoute,
   loadPlanForSlot,
   markRemainderCompleted,
@@ -237,20 +236,20 @@ export function SafeCashoutStepper({
     };
   }, []);
 
-  // Restore per-(route, inputAmount) plan with isolated legacy migration (v2 direct < v3 < v4) and completed-flow tombstones
+  // Restore per-(route, inputAmount) plan with isolated legacy migration (v2 direct < v3 < v4 < v5) and O(1) per-flow tombstones
   useEffect(() => {
     cancelPendingVerify();
 
     const storage = getSafeLocalStorage();
     setLegacySwapRecord(loadLegacySwapPlanForRoute(storage, route.routeKey));
 
-    const tombstones: CompletedFlowsMap = {
-      ...loadCompletedFlowsFromStorage(storage),
-      ...completedFlowsRef.current,
-    };
     const storageKey = buildPlanStorageKey(route.routeKey, inputAmountAtomic);
-    const fromMemory = applyCompletedTombstone(memoryPlansRef.current[storageKey] ?? null, tombstones, storage);
-    const fromDisk = loadPlanForSlot(storage, route.routeKey, inputAmountAtomic, tombstones);
+    const fromMemory = applyCompletedTombstone(
+      memoryPlansRef.current[storageKey] ?? null,
+      completedFlowsRef.current,
+      storage,
+    );
+    const fromDisk = loadPlanForSlot(storage, route.routeKey, inputAmountAtomic, completedFlowsRef.current);
     const candidate = selectPreferredPlan(fromMemory, fromDisk);
     const restored = doesPlanMatchQuote(candidate, route, inputAmountAtomic, estimatedSellAtomic) ? candidate : null;
 
@@ -312,12 +311,12 @@ export function SafeCashoutStepper({
     const storage = getSafeLocalStorage();
     const effective = savePlanToStorage(storage, plan, completedFlowsRef.current);
     recordCompletedFlow(completedFlowsRef.current, effective);
-    const tombstones: CompletedFlowsMap = {
-      ...loadCompletedFlowsFromStorage(storage),
-      ...completedFlowsRef.current,
-    };
     const key = buildPlanStorageKey(effective.routeKey, effective.inputAmountAtomic);
-    const existingMem = applyCompletedTombstone(memoryPlansRef.current[key] ?? null, tombstones, storage);
+    const existingMem = applyCompletedTombstone(
+      memoryPlansRef.current[key] ?? null,
+      completedFlowsRef.current,
+      storage,
+    );
     memoryPlansRef.current[key] = selectPreferredPlan(effective, existingMem) ?? effective;
     if (effective.remainderCompletedAt !== plan.remainderCompletedAt) {
       setPlan(effective);
@@ -656,13 +655,24 @@ export function SafeCashoutStepper({
     setPlan((prev) => {
       if (!prev) return prev;
       const storage = getSafeLocalStorage();
-      const tombstones: CompletedFlowsMap = {
-        ...loadCompletedFlowsFromStorage(storage),
-        ...completedFlowsRef.current,
-      };
-      const alreadyCompleted = applyCompletedTombstone(prev, tombstones, storage);
-      if (alreadyCompleted && alreadyCompleted.remainderCompletedAt !== null) {
-        return alreadyCompleted;
+      const completedAt = getCompletedFlowTimestamp(storage, prev.probeReference, completedFlowsRef.current, {
+        routeKey: prev.routeKey,
+        inputAmountAtomic: prev.inputAmountAtomic,
+      });
+      if (completedAt) {
+        const tombstones: CompletedFlowsMap = {
+          ...completedFlowsRef.current,
+          [prev.probeReference]: completedAt,
+        };
+        const diskSlot = loadPlanForSlot(storage, prev.routeKey, prev.inputAmountAtomic, tombstones);
+        const stamped = applyCompletedTombstone(prev, tombstones, storage);
+        const rich =
+          diskSlot && diskSlot.probeReference === prev.probeReference
+            ? selectPreferredPlan(diskSlot, stamped)
+            : stamped;
+        if (rich && rich.remainderCompletedAt !== null) {
+          return rich;
+        }
       }
       try {
         return attestExchangeCreditReceived(prev, new Date().toISOString());
