@@ -901,4 +901,72 @@ describe('TakeHomeApp + SafeCashoutStepper route-switch remount & tombstone regr
       getSpy.mockRestore();
     }
   });
+
+  it('replaces session-only completion (when all completion writes failed quota) with disk AMBIGUOUS lock on StorageEvent and clears session tombstone', async () => {
+    const receipt = buildFixtureReceipt();
+    const okxRoute = receipt.rankedRoutes.find((r) => r.exchangeId === 'okex')!;
+
+    const unlockedFlowA = attestExchangeCreditReceived(
+      applyOnChainProbeResult(
+        {
+          ...createSafeCashoutPlan({
+            planId: 'plan-r20-session-only-done',
+            mode: 'real',
+            route: okxRoute,
+            inputAmount: 500,
+            swapAmountConfirmedByUser: true,
+            totalSellAmount: 500,
+            depositAddress: DEPOSIT_ADDR,
+            probeReference: PROBE_REF_A,
+            remainderReference: REM_REF_A,
+            nowIso: '2026-12-07T11:50:00.000Z',
+          }),
+          swapCompleted: true,
+        },
+        {
+          status: 'ONCHAIN_VERIFIED_AWAITING_CREDIT',
+          signature: 'SigR20Dom1111111111111111111111111111111111111111111111111111111111111111111111111111',
+          slot: 310_000_202,
+          detail: 'Verified on mainnet',
+          checkedAt: '2026-12-07T11:51:00.000Z',
+        },
+      ),
+      '2026-12-07T11:52:00.000Z',
+    );
+    savePlanToStorage(window.localStorage, unlockedFlowA);
+
+    await act(async () => {
+      root.render(React.createElement(TakeHomeApp, { initialReceipt: receipt }));
+    });
+
+    // Block ALL localStorage writes while user clicks "Mark Bank Withdrawal Initiated" -> session-only completion!
+    const setSpy = vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => {
+      throw new Error('QuotaExceededError');
+    });
+    await act(async () => {
+      findButtonByText(container, 'Mark Bank Withdrawal Initiated').click();
+    });
+    expect(container.textContent).toContain('Cashout Checklist Complete');
+    setSpy.mockRestore();
+
+    // Another tab discovers duplicate transfers on disk (`AMBIGUOUS`) and fires StorageEvent
+    window.localStorage.setItem(
+      `takehome_fact_ambiguous_v1:${PROBE_REF_A}`,
+      JSON.stringify({
+        checkedAt: '2026-12-07T11:55:00.000Z',
+        detail: 'Disk AMBIGUOUS overrode unpersisted session-only completion.',
+      }),
+    );
+    await act(async () => {
+      window.dispatchEvent(
+        new StorageEvent('storage', {
+          key: `takehome_fact_ambiguous_v1:${PROBE_REF_A}`,
+        }),
+      );
+    });
+
+    expect(container.textContent).not.toContain('Cashout Checklist Complete');
+    expect(container.textContent).toContain('Disk AMBIGUOUS overrode unpersisted session-only completion.');
+    expect(container.querySelectorAll('a[href^="solana:"]').length).toBe(0);
+  });
 });

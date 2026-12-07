@@ -171,10 +171,10 @@ export function SafeCashoutStepper({
   const reconcilePlanWithTombstones = useCallback(
     (target: SafeCashoutPlan | null): boolean => {
       if (!target) return false;
-      if (target.remainderCompletedAt !== null) return true;
       const storage = getSafeLocalStorage();
-      // Single atomic per-reference lookup (with `target` as fallback so even if A's draft hit quota
-      // and only `takehome_fact_ambiguous_v1:<ref>` or a bare tombstone exists, A still locks immediately!)
+      // Single atomic per-reference lookup (with `target` as fallback; NEVER short-circuit on
+      // `target.remainderCompletedAt !== null` before consulting disk, so a session-only unpersisted
+      // completion immediately yields if another tab persisted `AMBIGUOUS` to disk!)
       const diskRefPlan = loadPlanForReference(
         storage,
         target.routeKey,
@@ -183,7 +183,7 @@ export function SafeCashoutStepper({
         completedFlowsRef.current,
         target,
       );
-      if (!diskRefPlan) return false;
+      if (!diskRefPlan) return target.remainderCompletedAt !== null;
 
       if (diskRefPlan.remainderCompletedAt !== null) {
         recordCompletedFlow(completedFlowsRef.current, diskRefPlan);
@@ -207,14 +207,18 @@ export function SafeCashoutStepper({
           memoryPlansRef.current[key] = diskRefPlan;
         }
         setPlan((prev) =>
-          prev && prev.probeReference === diskRefPlan.probeReference
+          prev &&
+          prev.probeReference === diskRefPlan.probeReference &&
+          (prev.probeStatus !== 'AMBIGUOUS' ||
+            prev.remainderCompletedAt !== null ||
+            prev.probeDetail !== diskRefPlan.probeDetail)
             ? diskRefPlan
             : prev,
         );
         return true;
       }
 
-      return false;
+      return target.remainderCompletedAt !== null;
     },
     [completedFlowsRef, memoryPlansRef],
   );
@@ -326,14 +330,21 @@ export function SafeCashoutStepper({
     const storage = getSafeLocalStorage();
     // Do NOT record `plan` into `completedFlowsRef` before `savePlanToStorage` verifies cross-tab AMBIGUOUS locks!
     const effective = savePlanToStorage(storage, plan, completedFlowsRef.current);
-    recordCompletedFlow(completedFlowsRef.current, effective);
     const key = buildPlanStorageKey(effective.routeKey, effective.inputAmountAtomic);
-    const existingMem = applyCompletedTombstone(
-      memoryPlansRef.current[key] ?? null,
-      completedFlowsRef.current,
-      storage,
-    );
-    memoryPlansRef.current[key] = selectPreferredPlan(effective, existingMem) ?? effective;
+    if (effective.probeStatus === 'AMBIGUOUS') {
+      delete completedFlowsRef.current[effective.probeReference];
+      if (!memoryPlansRef.current[key] || memoryPlansRef.current[key]?.probeReference === effective.probeReference) {
+        memoryPlansRef.current[key] = effective;
+      }
+    } else {
+      recordCompletedFlow(completedFlowsRef.current, effective);
+      const existingMem = applyCompletedTombstone(
+        memoryPlansRef.current[key] ?? null,
+        completedFlowsRef.current,
+        storage,
+      );
+      memoryPlansRef.current[key] = selectPreferredPlan(effective, existingMem) ?? effective;
+    }
     if (
       effective.remainderCompletedAt !== plan.remainderCompletedAt ||
       effective.probeStatus !== plan.probeStatus
