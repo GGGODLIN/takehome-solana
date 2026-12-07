@@ -66,6 +66,8 @@ export const savedPlanV2Schema = savedPlanV3Schema.omit({
   swapAmountConfirmedByUser: true,
 });
 
+export type LegacySwapPlanRecord = z.infer<typeof savedPlanV2Schema>;
+
 /**
  * Composite storage key anchoring every plan strictly to BOTH its route AND its exact input amount.
  * Prevents a re-quote with a different input amount (e.g. 3 SOL -> 1 SOL) from colliding with or
@@ -110,11 +112,16 @@ export function doesPlanMatchQuote(
 }
 
 /**
- * Loads all stored plans with independent per-key try/catch isolation so one corrupt legacy entry
- * can NEVER wipe out other routes or the current plans map.
- * Precedence (lowest -> highest): legacy v2 < legacy v3 single < current v3 plans map.
+ * Loads all active payable plans with independent per-key try/catch isolation so one corrupt legacy entry
+ * or unavailable storage can NEVER crash the UI or wipe out other routes.
+ * Precedence (lowest -> highest): legacy v2 (direct routes only) < legacy v3 single < current v3 plans map.
+ *
+ * Legacy v2 swap plans did not record `inputAmountAtomic` (e.g., 300 USDC = 300000000 could collide with
+ * 0.3 SOL = 300000000), so they are NEVER migrated into payable plans; instead they stay untouched in storage
+ * and are surfaced read-only via `loadLegacySwapPlanForRoute`.
  */
-export function loadPlansMapFromStorage(storage: StorageLike): Record<string, SafeCashoutPlan> {
+export function loadPlansMapFromStorage(storage: StorageLike | null): Record<string, SafeCashoutPlan> {
+  if (!storage) return {};
   const map: Record<string, SafeCashoutPlan> = {};
 
   // 1. Migrate legacy single-plan keys in ascending version order (v2 first, then v3)
@@ -129,11 +136,12 @@ export function loadPlansMapFromStorage(storage: StorageLike): Record<string, Sa
         continue;
       }
       const v2 = savedPlanV2Schema.safeParse(legacyJson);
-      if (v2.success) {
+      if (v2.success && !v2.data.requiresSwap) {
+        // Safe exact migration: direct routes have inputAsset === sellAsset, so inputAmountAtomic === totalSellAmountAtomic
         const migrated: SafeCashoutPlan = {
           ...v2.data,
           inputAmountAtomic: v2.data.totalSellAmountAtomic,
-          swapAmountConfirmedByUser: v2.data.requiresSwap ? v2.data.swapCompleted : true,
+          swapAmountConfirmedByUser: true,
         };
         map[buildPlanStorageKey(migrated.routeKey, migrated.inputAmountAtomic)] = migrated;
       }
@@ -163,12 +171,37 @@ export function loadPlansMapFromStorage(storage: StorageLike): Record<string, Sa
   return map;
 }
 
-export function savePlanToStorage(storage: StorageLike, plan: SafeCashoutPlan): void {
+/**
+ * Surfaces any archived legacy v2 swap plan for read-only reference (preserving historical probeReference
+ * and status without ever activating payment links against an unverified input amount).
+ */
+export function loadLegacySwapPlanForRoute(
+  storage: StorageLike | null,
+  routeKey: string,
+): LegacySwapPlanRecord | null {
+  if (!storage) return null;
+  try {
+    const legacyRaw = storage.getItem('takehome_safe_cashout_plan_v2');
+    if (!legacyRaw) return null;
+    const legacyJson: unknown = JSON.parse(legacyRaw);
+    if (savedPlanV3Schema.safeParse(legacyJson).success) return null;
+    const v2 = savedPlanV2Schema.safeParse(legacyJson);
+    if (v2.success && v2.data.requiresSwap && v2.data.routeKey === routeKey) {
+      return v2.data;
+    }
+  } catch {
+    // Ignore storage or JSON errors
+  }
+  return null;
+}
+
+export function savePlanToStorage(storage: StorageLike | null, plan: SafeCashoutPlan): void {
+  if (!storage) return;
   try {
     const map = loadPlansMapFromStorage(storage);
     map[buildPlanStorageKey(plan.routeKey, plan.inputAmountAtomic)] = plan;
     storage.setItem(STORAGE_MAP_KEY, JSON.stringify(map));
   } catch {
-    // Ignore storage quota errors
+    // Ignore storage quota / security errors
   }
 }

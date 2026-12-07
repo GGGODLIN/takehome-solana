@@ -14,6 +14,7 @@ import {
   getOffRampById,
   isRemainderUnlocked,
   isValidSolanaAddress,
+  loadLegacySwapPlanForRoute,
   loadPlansMapFromStorage,
   markRemainderCompleted,
   OFFRAMP_REGISTRY,
@@ -846,5 +847,90 @@ describe('TakeHome R4 regression suite — plan storage, quote matching, shared 
       simplePrices,
     });
     expect(step3Net).toBe(expectedNet);
+  });
+
+  it('never migrates legacy v2 swap plans into payable quotes (blocks 300 USDC vs 0.3 SOL atomic collision) and tolerates unavailable storage', () => {
+    const market = makeMarket([
+      makeTicker({
+        exchangeId: 'okex',
+        exchangeName: 'OKX',
+        coinId: 'usd-coin',
+        base: 'USDC',
+        target: 'EUR',
+        last: 0.925,
+        bidAskSpreadPct: 0.04,
+        costToMoveDownUsd: 500_000,
+      }),
+    ]);
+    const swap3Sol: JupiterSwapQuote = {
+      inputAsset: 'SOL',
+      outputAsset: 'USDC',
+      inputMint: CASHOUT_ASSETS.SOL.mint,
+      outputMint: CASHOUT_ASSETS.USDC.mint,
+      inAmountAtomic: '3000000000',
+      outAmountAtomic: '300000000',
+      otherAmountThresholdAtomic: '298500000',
+      priceImpactPct: 0.01,
+      slippageBps: 50,
+      contextSlot: 310_000_000,
+      fetchedAt: MOCK_NOW,
+      source: 'live-jupiter',
+    };
+    const receipt3Sol = evaluateCashoutRoutes({
+      fiat: 'EUR',
+      inputAsset: 'SOL',
+      inputAmount: 3,
+      userRegion: 'EEA',
+      market,
+      swapQuotes: [swap3Sol],
+      nowIso: MOCK_NOW,
+    });
+    const swapRoute = receipt3Sol.rankedRoutes[0]!;
+    const v3SwapUnlocked = attestExchangeCreditReceived(
+      applyOnChainProbeResult(
+        createSafeCashoutPlan({
+          planId: 'plan-v2-swap',
+          mode: 'real',
+          route: swapRoute,
+          inputAmount: 3,
+          swapAmountConfirmedByUser: true,
+          totalSellAmount: 300, // 300 USDC = 300000000 atomic (same string as 0.3 SOL in lamports!)
+          depositAddress: DEPOSIT_ADDR,
+          probeReference: PROBE_REF,
+          remainderReference: REM_REF,
+          nowIso: MOCK_NOW,
+        }),
+        {
+          status: 'ONCHAIN_VERIFIED_AWAITING_CREDIT',
+          signature: 'Sig111111111111111111111111111111111111111111111111111111111111111111111111111111111111',
+          slot: 310_000_001,
+          detail: 'verified',
+          checkedAt: MOCK_NOW,
+        },
+      ),
+      MOCK_NOW,
+    );
+    const legacyV2Swap = { ...v3SwapUnlocked } as Record<string, unknown>;
+    delete legacyV2Swap.inputAmountAtomic;
+    delete legacyV2Swap.swapAmountConfirmedByUser;
+
+    const storage = createMemoryStorage({
+      takehome_safe_cashout_plan_v2: JSON.stringify(legacyV2Swap),
+    });
+
+    // MUST NOT collide with 0.3 SOL (300000000 lamports) in active payable plans map
+    const activeMap = loadPlansMapFromStorage(storage);
+    expect(activeMap[buildPlanStorageKey(swapRoute.routeKey, '300000000')]).toBeUndefined();
+    expect(Object.keys(activeMap)).toHaveLength(0);
+
+    // Historical record MUST still be preserved and readable in read-only mode
+    const archived = loadLegacySwapPlanForRoute(storage, swapRoute.routeKey);
+    expect(archived?.probeReference).toBe(PROBE_REF);
+    expect(archived?.totalSellAmount).toBe(300);
+
+    // Unavailable storage (e.g. SecurityError returning null) MUST NOT throw
+    expect(loadPlansMapFromStorage(null)).toEqual({});
+    expect(loadLegacySwapPlanForRoute(null, swapRoute.routeKey)).toBeNull();
+    expect(() => savePlanToStorage(null, v3SwapUnlocked)).not.toThrow();
   });
 });

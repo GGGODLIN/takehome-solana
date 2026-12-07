@@ -31,15 +31,26 @@ import {
   formatAtomicToDecimal,
   isRemainderUnlocked,
   isValidSolanaAddress,
+  loadLegacySwapPlanForRoute,
   loadPlansMapFromStorage,
   markRemainderCompleted,
   parseDecimalToAtomic,
   savePlanToStorage,
   updateDepositAddressAndResetProbe,
+  type LegacySwapPlanRecord,
   type MarketSnapshot,
   type RouteEvaluation,
   type SafeCashoutPlan,
+  type StorageLike,
 } from '@/core/index';
+
+function getSafeLocalStorage(): StorageLike | null {
+  try {
+    return window.localStorage;
+  } catch {
+    return null;
+  }
+}
 
 interface SafeCashoutStepperProps {
   route: RouteEvaluation;
@@ -112,6 +123,7 @@ export function SafeCashoutStepper({
   // NEVER pre-fill real swap received amount with Jupiter estimate (forces explicit user entry of actual received balance)
   const [confirmedSwapInput, setConfirmedSwapInput] = useState<string>('');
   const [plan, setPlan] = useState<SafeCashoutPlan | null>(null);
+  const [legacySwapRecord, setLegacySwapRecord] = useState<LegacySwapPlanRecord | null>(null);
   const [probeQr, setProbeQr] = useState<{ uri: string; dataUrl: string } | null>(null);
   const [remainderQr, setRemainderQr] = useState<{ uri: string; dataUrl: string } | null>(null);
   const [checkingProbe, setCheckingProbe] = useState(false);
@@ -133,21 +145,42 @@ export function SafeCashoutStepper({
     };
   }, []);
 
-  // Restore per-(route, inputAmount) plan with isolated legacy migration (v2 < v3 < map)
+  // Restore per-(route, inputAmount) plan with isolated legacy migration (v2 direct < v3 < map)
   useEffect(() => {
     cancelPendingVerify();
 
-    const plansMap = loadPlansMapFromStorage(window.localStorage);
+    const storage = getSafeLocalStorage();
+    setLegacySwapRecord(loadLegacySwapPlanForRoute(storage, route.routeKey));
+
+    const plansMap = loadPlansMapFromStorage(storage);
     const candidate = plansMap[buildPlanStorageKey(route.routeKey, inputAmountAtomic)] ?? null;
     const restored = doesPlanMatchQuote(candidate, route, inputAmountAtomic, estimatedSellAtomic) ? candidate : null;
 
     if (restored) {
-      setPlan(restored);
-      setMode(restored.mode);
-      setAddressInput(restored.mode === 'real' ? restored.depositAddress : '');
+      // If awaiting post-swap confirmation, re-sync unconfirmed estimate & split to live quote while preserving mode/address/refs
+      const synced =
+        restored.requiresSwap &&
+        !restored.swapAmountConfirmedByUser &&
+        restored.totalSellAmountAtomic !== estimatedSellAtomic
+          ? createSafeCashoutPlan({
+              planId: restored.planId,
+              mode: restored.mode,
+              route,
+              inputAmount,
+              swapAmountConfirmedByUser: false,
+              totalSellAmount: estimatedSellDecimal,
+              depositAddress: restored.depositAddress,
+              probeReference: restored.probeReference,
+              remainderReference: restored.remainderReference,
+              nowIso: restored.updatedAt,
+            })
+          : restored;
+      setPlan(synced);
+      setMode(synced.mode);
+      setAddressInput(synced.mode === 'real' ? synced.depositAddress : '');
       setConfirmedSwapInput(
-        restored.requiresSwap && restored.swapAmountConfirmedByUser
-          ? formatAtomicToDecimal(BigInt(restored.totalSellAmountAtomic), CASHOUT_ASSETS[restored.sellAsset].decimals)
+        synced.requiresSwap && synced.swapAmountConfirmedByUser
+          ? formatAtomicToDecimal(BigInt(synced.totalSellAmountAtomic), CASHOUT_ASSETS[synced.sellAsset].decimals)
           : '',
       );
       return;
@@ -177,19 +210,24 @@ export function SafeCashoutStepper({
   // Persist crash-resumable state per (routeKey, inputAmountAtomic) only when plan matches current quote
   useEffect(() => {
     if (!plan || !planMatchesRoute) return;
-    savePlanToStorage(window.localStorage, plan);
+    savePlanToStorage(getSafeLocalStorage(), plan);
   }, [plan, planMatchesRoute]);
 
   const activePlan = planMatchesRoute ? plan : null;
   const planSellMeta = activePlan ? CASHOUT_ASSETS[activePlan.sellAsset] : sellMeta;
 
-  // Enforce orderbook -2% depth safety limit using the EXACT SAME USD valuation helper as evaluateCashoutRoutes
+  // Enforce orderbook -2% depth safety limit using the EXACT SAME USD valuation helper as evaluateCashoutRoutes.
+  // Before user confirms actual post-swap output, evaluate against the live quote estimate (not an older cached estimate).
   const actualSellOrderUsd = useMemo(() => {
     if (!activePlan) return 0;
     const usdPerUnit = computeSellAssetUsdPrice(simplePrices, activePlan.sellAsset, route.ticker);
     if (usdPerUnit === null) return Number.POSITIVE_INFINITY;
-    return activePlan.totalSellAmount * usdPerUnit;
-  }, [activePlan, route.ticker, simplePrices]);
+    const sellQty =
+      activePlan.requiresSwap && !activePlan.swapAmountConfirmedByUser
+        ? Number(estimatedSellDecimal)
+        : activePlan.totalSellAmount;
+    return sellQty * usdPerUnit;
+  }, [activePlan, route.ticker, simplePrices, estimatedSellDecimal]);
 
   const actualDepthExceeded = Boolean(
     activePlan &&
@@ -601,6 +639,20 @@ export function SafeCashoutStepper({
           <ShieldAlert className="mt-0.5 h-4 w-4 shrink-0 text-rose-700" />
           Actual sell size (~${Math.round(actualSellOrderUsd).toLocaleString('en-US')}) exceeds {route.exchangeName}&apos;s live -2% orderbook depth ($
           {Math.round(route.ticker?.costToMoveDownUsd ?? 0).toLocaleString('en-US')}). Payment links stay locked until you split or pick a deeper venue.
+        </div>
+      )}
+
+      {legacySwapRecord && (
+        <div className="mt-4 flex items-start gap-2.5 rounded-xl border border-amber-300 bg-amber-50 px-4 py-3 text-xs text-amber-950">
+          <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-700" />
+          <div>
+            <span className="font-bold">Archived v2 swap plan found (read-only):</span>{' '}
+            {legacySwapRecord.totalSellAmount} {legacySwapRecord.sellAsset} · status{' '}
+            <span className="font-mono-num font-semibold">{legacySwapRecord.probeStatus}</span> · ref{' '}
+            <span className="font-mono-num">{legacySwapRecord.probeReference.slice(0, 12)}…</span>. Payment links are
+            disabled for legacy v2 swap plans because the original input amount was not recorded; confirm a new plan
+            below if needed.
+          </div>
         </div>
       )}
 
