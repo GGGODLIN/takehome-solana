@@ -20,6 +20,7 @@ import {
   isRemainderUnlocked,
   isValidSolanaAddress,
   LEGACY_V3_MAP_KEY,
+  loadCompletedFlowsFromStorage,
   loadCompletedPlanByRef,
   loadLegacySwapPlanForRoute,
   loadPlanForReference,
@@ -3203,6 +3204,160 @@ describe('TakeHome R4 regression suite — plan storage, quote matching, shared 
     const r20TieStorage = createMemoryStorage(r20TieRaw);
     expect(r20TieMod.loadPlanForSlot(r20TieStorage, swapRoute.routeKey, '3000000000')?.probeReference).toBe(
       tieR20RefB,
+    );
+
+    // 8a. R23 High #1: Retrying or updating (`11:04` < `11:08`) an already pre-`ambKey`-sealed completion
+    // after a losing `ambKey` exists (with `takehome_first_terminal_v1:` blocked by quota) MUST preserve its
+    // `'t'` witness seal across ALL 4 completion prefixes (including ref-only `loadCompletedPlanByRef` on `done_plan_v6`)!
+    const validSealRefs = [
+      '5ZWj7a1f8tWkjBESHKgrLmXshuXxqeY9SYcfbshpAqP1',
+      '5ZWj7a1f8tWkjBESHKgrLmXshuXxqeY9SYcfbshpAqP2',
+      '5ZWj7a1f8tWkjBESHKgrLmXshuXxqeY9SYcfbshpAqP3',
+      '5ZWj7a1f8tWkjBESHKgrLmXshuXxqeY9SYcfbshpAqP4',
+    ] as const;
+    const completionPrefixes = [
+      'takehome_done_plan_v6:',
+      'takehome_completed_flow_v1:',
+      'takehome_completed_plan_v1:',
+      'takehome_fact_done_ts_v1:',
+    ] as const;
+    for (let idx = 0; idx < completionPrefixes.length; idx += 1) {
+      const prefix = completionPrefixes[idx]!;
+      const retrySealRef = validSealRefs[idx]!;
+      const retrySealRaw: Record<string, string> = {};
+      const retrySealStorage: StorageLike = {
+        getItem: (k) => (k in retrySealRaw ? retrySealRaw[k]! : null),
+        setItem: (k, v) => {
+          if (!k.startsWith(prefix) && !k.startsWith('takehome_fact_ambiguous_v1:') && !k.startsWith('takehome_fallback_index_')) {
+            throw new Error('QuotaExceededError');
+          }
+          retrySealRaw[k] = v;
+        },
+        get length() {
+          return Object.keys(retrySealRaw).length;
+        },
+        key: (i) => Object.keys(retrySealRaw)[i] ?? null,
+      };
+      // 1. Completion `11:08` lands and seals BEFORE `ambKey`.
+      const firstDone = savePlanToStorage(retrySealStorage, { ...doneA, probeReference: retrySealRef });
+      expect(firstDone.remainderCompletedAt).toBe('2026-12-07T11:08:00.000Z');
+      // 2. Late losing `ambKey` lands on disk (without `takehome_first_terminal_v1:`).
+      retrySealRaw[`takehome_fact_ambiguous_v1:${retrySealRef}`] = JSON.stringify({
+        checkedAt: '2026-12-07T11:09:00.000Z',
+        detail: 'Late ambiguous after sealed completion',
+      });
+      // 3. Same-timestamp retry AND earlier-timestamp (`11:04`) update MUST BOTH preserve the pre-amb seal!
+      const retriedSame = savePlanToStorage(retrySealStorage, {
+        ...doneA,
+        probeReference: retrySealRef,
+        remainderSentSignature: '5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d11111111111111111111111111111111111111111111',
+      });
+      expect(retriedSame.probeStatus).not.toBe('AMBIGUOUS');
+      expect(retriedSame.remainderCompletedAt).toBe('2026-12-07T11:08:00.000Z');
+
+      const retriedEarlier = savePlanToStorage(retrySealStorage, {
+        ...doneA,
+        probeReference: retrySealRef,
+        remainderCompletedAt: '2026-12-07T11:04:00.000Z',
+      });
+      expect(retriedEarlier.probeStatus).not.toBe('AMBIGUOUS');
+      expect(retriedEarlier.remainderCompletedAt).toBe('2026-12-07T11:04:00.000Z');
+      expect(getCompletedFlowTimestamp(retrySealStorage, retrySealRef)).toBe('2026-12-07T11:04:00.000Z');
+      if (prefix === 'takehome_done_plan_v6:' || prefix === 'takehome_completed_plan_v1:') {
+        expect(loadCompletedPlanByRef(retrySealStorage, retrySealRef)?.remainderCompletedAt).toBe(
+          '2026-12-07T11:04:00.000Z',
+        );
+      }
+      expect(loadCompletedFlowsFromStorage(retrySealStorage)[retrySealRef]).toBe('2026-12-07T11:04:00.000Z');
+    }
+
+    // 8b. R23 High #2: Caller-supplied RFC-3339 lowercase `'t'` timestamp (`2026-12-07t11:08:00.000Z`) arriving
+    // AFTER `ambKey` has already persisted MUST be normalized at entry and NEVER mistaken for an internal pre-amb seal!
+    const validSpoofRefs = [
+      '6dM4Tq2xY7kLp9vN3rW8sB1cH5jF4gD2zQ9aE7mK3pR5',
+      '6dM4Tq2xY7kLp9vN3rW8sB1cH5jF4gD2zQ9aE7mK3pR6',
+      '6dM4Tq2xY7kLp9vN3rW8sB1cH5jF4gD2zQ9aE7mK3pR7',
+      '6dM4Tq2xY7kLp9vN3rW8sB1cH5jF4gD2zQ9aE7mK3pR8',
+    ] as const;
+    for (let idx = 0; idx < completionPrefixes.length; idx += 1) {
+      const prefix = completionPrefixes[idx]!;
+      const spoofRef = validSpoofRefs[idx]!;
+      const spoofRaw: Record<string, string> = {};
+      let ambInjected = false;
+      const spoofStorage: StorageLike = {
+        getItem: (k) => (k in spoofRaw ? spoofRaw[k]! : null),
+        setItem: (k, v) => {
+          if (!ambInjected && k.startsWith(prefix)) {
+            ambInjected = true;
+            spoofRaw[`takehome_fact_ambiguous_v1:${spoofRef}`] = JSON.stringify({
+              checkedAt: '2026-12-07T11:07:30.000Z',
+              detail: 'Ambiguous won before caller-supplied lowercase t write',
+            });
+          }
+          if (!k.startsWith(prefix)) {
+            throw new Error('QuotaExceededError');
+          }
+          spoofRaw[k] = v;
+        },
+        get length() {
+          return Object.keys(spoofRaw).length;
+        },
+        key: (i) => Object.keys(spoofRaw)[i] ?? null,
+      };
+      const spoofRes = savePlanToStorage(spoofStorage, {
+        ...doneA,
+        probeReference: spoofRef,
+        remainderCompletedAt: '2026-12-07t11:08:00.000Z',
+      });
+      expect(spoofRes.probeStatus).toBe('AMBIGUOUS');
+      expect(spoofRes.remainderCompletedAt).toBeNull();
+      expect(getCompletedFlowTimestamp(spoofStorage, spoofRef)).toBeNull();
+    }
+
+    // 8c. R23 Medium #3:
+    // (i) Re-saving older R20 flow `tieR20RefA` after upgrade MUST NOT backfill a partial 16-hex leaf that hijacks `tieR20RefB`!
+    r20TieMod.savePlanToStorage(r20TieStorage, {
+      ...baseA,
+      probeReference: tieR20RefA,
+      updatedAt: '2026-12-07T11:35:00.000Z',
+    });
+    expect(r20TieMod.loadPlanForSlot(r20TieStorage, swapRoute.routeKey, '3000000000')?.probeReference).toBe(
+      tieR20RefB,
+    );
+    // (ii) Pre-upgrade R20 state where ONLY older `tieR20RefA` persisted an 18-hex leaf while newer `tieR20RefB`
+    // (`fnv8(B) > fnv8(A)`) failed leaf quota and persisted `activeRefKey = tieR20RefB` -> MUST still select `tieR20RefB`!
+    const single18Raw: Record<string, string> = {
+      [`takehome_draft_v6:${slotKey}::${tieR20RefA}`]: JSON.stringify({ ...baseA, probeReference: tieR20RefA }),
+      [`takehome_draft_v6:${slotKey}::${tieR20RefB}`]: JSON.stringify({ ...flowB, probeReference: tieR20RefB }),
+      [`takehome_flow_born_v1:${tieR20RefA}`]: JSON.stringify({ bornMs: sameTieMs, seq: 1 }),
+      [`takehome_flow_born_v1:${tieR20RefB}`]: JSON.stringify({ bornMs: sameTieMs, seq: 1 }),
+      [`takehome_active_ref_v1:${slotKey}`]: tieR20RefB,
+      [`takehome_slot_birth_v1:${slotKey}:L:${hex18TieA}`]: tieR20RefA,
+    };
+    for (let d = 1; d < 18; d += 1) {
+      single18Raw[`takehome_slot_birth_v1:${slotKey}:B:${hex18TieA.slice(0, d)}`] = '1';
+    }
+    const single18Storage = createMemoryStorage(single18Raw);
+    expect(r20TieMod.loadPlanForSlot(single18Storage, swapRoute.routeKey, '3000000000')?.probeReference).toBe(
+      tieR20RefB,
+    );
+
+    // 8d. R23 Low #4: `loadCompletedFlowsFromStorage` normalizes sealed lowercase `'t'` on `completed_flow_v1` to `'T'`!
+    const normMapRaw: Record<string, string> = {
+      'takehome_completed_flow_v1:5ZWj7a1f8tWkjBESHKgrLmXshuXxqeY9SYcfbshpAqP9': '2026-12-07t11:08:00.000Z',
+    };
+    const normMapStorage: StorageLike = {
+      getItem: (k) => (k in normMapRaw ? normMapRaw[k]! : null),
+      setItem: (k, v) => {
+        normMapRaw[k] = v;
+      },
+      get length() {
+        return Object.keys(normMapRaw).length;
+      },
+      key: (i) => Object.keys(normMapRaw)[i] ?? null,
+    };
+    expect(loadCompletedFlowsFromStorage(normMapStorage)['5ZWj7a1f8tWkjBESHKgrLmXshuXxqeY9SYcfbshpAqP9']).toBe(
+      '2026-12-07T11:08:00.000Z',
     );
   });
 });
