@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   applyOnChainProbeResult,
   attestExchangeCreditReceived,
+  buildCompletedFlowKey,
   buildPlanStorageKey,
   createSafeCashoutPlan,
   evaluateCashoutRoutes,
@@ -399,5 +400,149 @@ describe('TakeHomeApp + SafeCashoutStepper route-switch remount & tombstone regr
     expect(Array.from(container.querySelectorAll('a')).some((a) => a.textContent?.includes('Send Remainder'))).toBe(
       false,
     );
+  });
+
+  it('tears down unlocked Send Remainder controls in Tab 2 immediately on StorageEvent when Tab 1 completes the same flow', async () => {
+    const receipt = buildFixtureReceipt();
+    const okxRoute = receipt.rankedRoutes.find((r) => r.exchangeId === 'okex')!;
+
+    const unlockedOkx = attestExchangeCreditReceived(
+      applyOnChainProbeResult(
+        createSafeCashoutPlan({
+          planId: 'plan-live-dual-tab',
+          mode: 'real',
+          route: okxRoute,
+          inputAmount: 500,
+          swapAmountConfirmedByUser: true,
+          totalSellAmount: 500,
+          depositAddress: DEPOSIT_ADDR,
+          probeReference: PROBE_REF_A,
+          remainderReference: REM_REF_A,
+          nowIso: FIXED_NOW_ISO,
+        }),
+        {
+          status: 'ONCHAIN_VERIFIED_AWAITING_CREDIT',
+          signature: 'SigDual111111111111111111111111111111111111111111111111111111111111111111111111111111111',
+          slot: 310_000_040,
+          detail: 'verified',
+          checkedAt: FIXED_NOW_ISO,
+        },
+      ),
+      FIXED_NOW_ISO,
+    );
+    savePlanToStorage(window.localStorage, unlockedOkx);
+
+    // Mount Tab 1 and Tab 2 simultaneously showing the same unlocked 499 USDC remainder
+    const tab2Container = document.createElement('div');
+    document.body.appendChild(tab2Container);
+    const tab2Root = createRoot(tab2Container);
+    try {
+      await act(async () => {
+        root.render(React.createElement(TakeHomeApp, { initialReceipt: receipt }));
+        tab2Root.render(React.createElement(TakeHomeApp, { initialReceipt: receipt }));
+      });
+      expect(container.querySelectorAll('a[href^="solana:"]').length).toBe(1);
+      expect(tab2Container.querySelectorAll('a[href^="solana:"]').length).toBe(1);
+
+      // Tab 1 completes the flow and writes the disjoint per-flow tombstone
+      await act(async () => {
+        findButtonByText(container, 'Mark Bank Withdrawal Initiated').click();
+      });
+      expect(container.querySelectorAll('a[href^="solana:"]').length).toBe(0);
+
+      // Browser delivers StorageEvent to Tab 2
+      await act(async () => {
+        window.dispatchEvent(
+          new StorageEvent('storage', {
+            key: buildCompletedFlowKey(PROBE_REF_A),
+            newValue: FIXED_NOW_ISO,
+          }),
+        );
+      });
+
+      // Tab 2 MUST immediately close Send Remainder link, QR, and URI copy controls!
+      const tab2Section = getStepperSection(tab2Container);
+      expect(tab2Section.textContent).toContain('Cashout Checklist Complete');
+      expect(tab2Container.querySelectorAll('a[href^="solana:"]').length).toBe(0);
+    } finally {
+      act(() => {
+        tab2Root.unmount();
+      });
+      tab2Container.remove();
+    }
+  });
+
+  it('blocks Send Remainder click and Copy URI even before StorageEvent if another tab already completed the flow', async () => {
+    const receipt = buildFixtureReceipt();
+    const okxRoute = receipt.rankedRoutes.find((r) => r.exchangeId === 'okex')!;
+
+    const unlockedOkx = attestExchangeCreditReceived(
+      applyOnChainProbeResult(
+        createSafeCashoutPlan({
+          planId: 'plan-click-guard',
+          mode: 'real',
+          route: okxRoute,
+          inputAmount: 500,
+          swapAmountConfirmedByUser: true,
+          totalSellAmount: 500,
+          depositAddress: DEPOSIT_ADDR,
+          probeReference: PROBE_REF_A,
+          remainderReference: REM_REF_A,
+          nowIso: FIXED_NOW_ISO,
+        }),
+        {
+          status: 'ONCHAIN_VERIFIED_AWAITING_CREDIT',
+          signature: 'SigClick11111111111111111111111111111111111111111111111111111111111111111111111111111111',
+          slot: 310_000_050,
+          detail: 'verified',
+          checkedAt: FIXED_NOW_ISO,
+        },
+      ),
+      FIXED_NOW_ISO,
+    );
+    savePlanToStorage(window.localStorage, unlockedOkx);
+
+    const writeTextMock = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: { writeText: writeTextMock },
+    });
+
+    await act(async () => {
+      root.render(React.createElement(TakeHomeApp, { initialReceipt: receipt }));
+    });
+    const sendLink = container.querySelector<HTMLAnchorElement>('a[href^="solana:"]');
+    expect(sendLink).not.toBeNull();
+
+    // Another tab completes the flow on disk WITHOUT dispatching a StorageEvent
+    savePlanToStorage(window.localStorage, markRemainderCompleted(unlockedOkx, null, '2026-12-07T12:00:05.000Z'));
+
+    // Clicking Send Remainder MUST preventDefault AND immediately lock Tab 2 UI!
+    const clickEvent = new MouseEvent('click', { bubbles: true, cancelable: true });
+    await act(async () => {
+      sendLink!.dispatchEvent(clickEvent);
+    });
+    expect(clickEvent.defaultPrevented).toBe(true);
+    expect(container.textContent).toContain('Cashout Checklist Complete');
+    expect(container.querySelectorAll('a[href^="solana:"]').length).toBe(0);
+
+    // Repeat the same test for the Copy URI button
+    window.localStorage.clear();
+    savePlanToStorage(window.localStorage, unlockedOkx);
+    act(() => {
+      root.unmount();
+    });
+    root = createRoot(container);
+    await act(async () => {
+      root.render(React.createElement(TakeHomeApp, { initialReceipt: receipt }));
+    });
+    const copyBtn = findButtonByText(container, 'URI');
+    savePlanToStorage(window.localStorage, markRemainderCompleted(unlockedOkx, null, '2026-12-07T12:00:06.000Z'));
+    await act(async () => {
+      copyBtn.click();
+    });
+    expect(writeTextMock).not.toHaveBeenCalled();
+    expect(container.textContent).toContain('Cashout Checklist Complete');
+    expect(container.querySelectorAll('a[href^="solana:"]').length).toBe(0);
   });
 });

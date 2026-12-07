@@ -1151,5 +1151,102 @@ describe('TakeHome R4 regression suite — plan storage, quote matching, shared 
     ]!;
     expect(reloadedCrossTab.remainderCompletedAt).toBe('2026-12-07T03:10:00.000Z');
     expect(isRemainderUnlocked(reloadedCrossTab)).toBe(false);
+
+    // R11 #2 (Quota recovery + refusal to erase un-tombstoned v4 completion):
+    // Step A: tombstone write fails due to quota while v4 write succeeds (only v4 holds completion).
+    let failTombstoneWrites = true;
+    const rawQuotaStore: Record<string, string> = {};
+    const flakyQuotaStorage: StorageLike = {
+      getItem: (k: string) => (k in rawQuotaStore ? rawQuotaStore[k]! : null),
+      setItem: (k: string, v: string) => {
+        if (failTombstoneWrites && k.startsWith('takehome_completed_flow_v1:')) {
+          throw new Error('QuotaExceededError');
+        }
+        rawQuotaStore[k] = v;
+      },
+    };
+    savePlanToStorage(flakyQuotaStorage, flowACompleted);
+    expect(rawQuotaStore[`takehome_completed_flow_v1:${flowACompleted.probeReference}`]).toBeUndefined();
+    expect(
+      loadPlansMapFromStorage(flakyQuotaStorage)[buildPlanStorageKey(swapRoute.routeKey, '3000000000')]
+        ?.remainderCompletedAt,
+    ).toBe('2026-12-07T03:10:00.000Z');
+
+    // Step B: while tombstone write STILL fails, switching to Walkthrough B MUST NOT overwrite the completed v4 record!
+    savePlanToStorage(flakyQuotaStorage, flowBWalkthrough);
+    expect(
+      loadPlansMapFromStorage(flakyQuotaStorage)[buildPlanStorageKey(swapRoute.routeKey, '3000000000')]
+        ?.probeReference,
+    ).toBe(flowACompleted.probeReference);
+
+    // Step C: once quota recovers, switching to Walkthrough B flushes A's disjoint tombstone FIRST, then writes B.
+    // A stale unlocked copy of A arriving later MUST still be stamped completed!
+    failTombstoneWrites = false;
+    savePlanToStorage(flakyQuotaStorage, flowBWalkthrough);
+    expect(rawQuotaStore[`takehome_completed_flow_v1:${flowACompleted.probeReference}`]).toBe(
+      '2026-12-07T03:10:00.000Z',
+    );
+    const staleAfterRecovery = savePlanToStorage(flakyQuotaStorage, flowAUnlockedLater);
+    expect(staleAfterRecovery.remainderCompletedAt).toBe('2026-12-07T03:10:00.000Z');
+    expect(isRemainderUnlocked(staleAfterRecovery)).toBe(false);
+
+    // R11 #3 (Concurrent completions use disjoint per-flow keys -> zero lost updates across tabs):
+    const concurrentStore = createMemoryStorage();
+    const flowBUnlocked = attestExchangeCreditReceived(
+      applyOnChainProbeResult(
+        {
+          ...flowBWalkthrough,
+          mode: 'real',
+          swapCompleted: true,
+        },
+        {
+          status: 'ONCHAIN_VERIFIED_AWAITING_CREDIT',
+          signature: 'SigB11111111111111111111111111111111111111111111111111111111111111111111111111111111111',
+          slot: 310_000_030,
+          detail: 'verified',
+          checkedAt: '2026-12-07T03:21:00.000Z',
+        },
+      ),
+      '2026-12-07T03:22:00.000Z',
+    );
+    const flowBCompleted = markRemainderCompleted(flowBUnlocked, null, '2026-12-07T03:23:00.000Z');
+    savePlanToStorage(concurrentStore, flowACompleted);
+    savePlanToStorage(concurrentStore, flowBCompleted);
+    expect(concurrentStore.store[`takehome_completed_flow_v1:${flowACompleted.probeReference}`]).toBe(
+      '2026-12-07T03:10:00.000Z',
+    );
+    expect(concurrentStore.store[`takehome_completed_flow_v1:${flowBCompleted.probeReference}`]).toBe(
+      '2026-12-07T03:23:00.000Z',
+    );
+
+    // R11 #4 (Legacy planId collision across distinct routes MUST NOT cross-complete another route):
+    const collidingPlanId = 'plan-1700000000000-1';
+    const okxLegacyCompleted = markRemainderCompleted(
+      { ...v3SwapUnlocked, planId: collidingPlanId },
+      null,
+      '2026-12-07T03:40:00.000Z',
+    );
+    const krakenLegacyUnlocked = {
+      ...flowBUnlocked,
+      planId: collidingPlanId,
+      routeKey: 'kraken_usdc_eur',
+      offRampId: 'kraken_usdc_eur',
+      exchangeName: 'Kraken',
+      inputAsset: 'USDC' as const,
+      sellAsset: 'USDC' as const,
+      requiresSwap: false,
+      inputAmountAtomic: '500000000',
+      totalSellAmountAtomic: '500000000',
+      totalSellAmount: 500,
+    };
+    const collisionStorage = createMemoryStorage();
+    savePlanToStorage(collisionStorage, okxLegacyCompleted);
+    const savedKraken = savePlanToStorage(collisionStorage, krakenLegacyUnlocked);
+    expect(savedKraken.remainderCompletedAt).toBeNull();
+    expect(isRemainderUnlocked(savedKraken)).toBe(true);
+    expect(
+      loadPlansMapFromStorage(collisionStorage)[buildPlanStorageKey('kraken_usdc_eur', '500000000')]
+        ?.remainderCompletedAt,
+    ).toBeNull();
   });
 });

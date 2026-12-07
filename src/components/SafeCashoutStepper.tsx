@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect, useMemo, useRef, useState, type RefObject } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type MouseEvent, type RefObject } from 'react';
 import { Keypair } from '@solana/web3.js';
 import QRCode from 'qrcode';
 import {
@@ -30,6 +30,7 @@ import {
   doesPlanMatchQuote,
   FIAT_CORRIDORS,
   formatAtomicToDecimal,
+  getCompletedFlowTimestamp,
   isRemainderUnlocked,
   isValidSolanaAddress,
   loadCompletedFlowsFromStorage,
@@ -160,6 +161,59 @@ export function SafeCashoutStepper({
   const memoryPlansRef = sessionPlansRef ?? localFallbackPlansRef;
   const localFallbackCompletedFlowsRef = useRef<CompletedFlowsMap>({});
   const completedFlowsRef = sessionCompletedFlowsRef ?? localFallbackCompletedFlowsRef;
+  const planRef = useRef<SafeCashoutPlan | null>(null);
+  planRef.current = plan;
+
+  /**
+   * Synchronously reconciles a plan against disk/session per-flow tombstones.
+   * Returns `true` if the flow has already been completed (e.g. in another browser tab),
+   * immediately locking React state so payment links, QR codes, and URI copy controls close.
+   */
+  const reconcilePlanWithTombstones = useCallback(
+    (target: SafeCashoutPlan | null): boolean => {
+      if (!target) return false;
+      if (target.remainderCompletedAt !== null) return true;
+      const storage = getSafeLocalStorage();
+      const completedAt = getCompletedFlowTimestamp(storage, target.probeReference, completedFlowsRef.current);
+      if (!completedAt) return false;
+      const tombstones: CompletedFlowsMap = {
+        ...completedFlowsRef.current,
+        [target.probeReference]: completedAt,
+      };
+      const stamped = applyCompletedTombstone(target, tombstones, storage);
+      if (!stamped || stamped.remainderCompletedAt === null) return false;
+      recordCompletedFlow(completedFlowsRef.current, stamped);
+      const key = buildPlanStorageKey(stamped.routeKey, stamped.inputAmountAtomic);
+      memoryPlansRef.current[key] = selectPreferredPlan(stamped, memoryPlansRef.current[key] ?? null) ?? stamped;
+      setPlan((prev) =>
+        prev && prev.probeReference === stamped.probeReference && prev.remainderCompletedAt === null
+          ? stamped
+          : prev,
+      );
+      return true;
+    },
+    [completedFlowsRef, memoryPlansRef],
+  );
+
+  // Live cross-tab sync: immediately tear down payment controls if another tab completes this flow
+  useEffect(() => {
+    const syncActiveFlow = () => {
+      reconcilePlanWithTombstones(planRef.current);
+    };
+    const handleVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        syncActiveFlow();
+      }
+    };
+    window.addEventListener('storage', syncActiveFlow);
+    window.addEventListener('focus', syncActiveFlow);
+    document.addEventListener('visibilitychange', handleVisibility);
+    return () => {
+      window.removeEventListener('storage', syncActiveFlow);
+      window.removeEventListener('focus', syncActiveFlow);
+      document.removeEventListener('visibilitychange', handleVisibility);
+    };
+  }, [reconcilePlanWithTombstones]);
 
   const cancelPendingVerify = () => {
     verifyReqIdRef.current += 1;
@@ -187,8 +241,8 @@ export function SafeCashoutStepper({
     };
     const plansMap = loadPlansMapFromStorage(storage, completedFlowsRef.current);
     const storageKey = buildPlanStorageKey(route.routeKey, inputAmountAtomic);
-    const fromMemory = applyCompletedTombstone(memoryPlansRef.current[storageKey] ?? null, tombstones);
-    const fromDisk = applyCompletedTombstone(plansMap[storageKey] ?? null, tombstones);
+    const fromMemory = applyCompletedTombstone(memoryPlansRef.current[storageKey] ?? null, tombstones, storage);
+    const fromDisk = applyCompletedTombstone(plansMap[storageKey] ?? null, tombstones, storage);
     const candidate = selectPreferredPlan(fromMemory, fromDisk);
     const restored = doesPlanMatchQuote(candidate, route, inputAmountAtomic, estimatedSellAtomic) ? candidate : null;
 
@@ -255,7 +309,7 @@ export function SafeCashoutStepper({
       ...completedFlowsRef.current,
     };
     const key = buildPlanStorageKey(effective.routeKey, effective.inputAmountAtomic);
-    const existingMem = applyCompletedTombstone(memoryPlansRef.current[key] ?? null, tombstones);
+    const existingMem = applyCompletedTombstone(memoryPlansRef.current[key] ?? null, tombstones, storage);
     memoryPlansRef.current[key] = selectPreferredPlan(effective, existingMem) ?? effective;
     if (effective.remainderCompletedAt !== plan.remainderCompletedAt) {
       setPlan(effective);
@@ -593,11 +647,12 @@ export function SafeCashoutStepper({
     if (realExecutionBlocked) return;
     setPlan((prev) => {
       if (!prev) return prev;
+      const storage = getSafeLocalStorage();
       const tombstones: CompletedFlowsMap = {
-        ...loadCompletedFlowsFromStorage(getSafeLocalStorage()),
+        ...loadCompletedFlowsFromStorage(storage),
         ...completedFlowsRef.current,
       };
-      const alreadyCompleted = applyCompletedTombstone(prev, tombstones);
+      const alreadyCompleted = applyCompletedTombstone(prev, tombstones, storage);
       if (alreadyCompleted && alreadyCompleted.remainderCompletedAt !== null) {
         return alreadyCompleted;
       }
@@ -624,7 +679,16 @@ export function SafeCashoutStepper({
     });
   };
 
+  const handlePaymentLinkClick = (e: MouseEvent<HTMLAnchorElement>) => {
+    if (reconcilePlanWithTombstones(activePlan)) {
+      e.preventDefault();
+    }
+  };
+
   const copyUri = async (which: 'probe' | 'remainder', uri: string) => {
+    if (reconcilePlanWithTombstones(activePlan)) {
+      return;
+    }
     try {
       await navigator.clipboard.writeText(uri);
       setCopiedUri(which);
@@ -923,6 +987,7 @@ export function SafeCashoutStepper({
                     <div className="mt-2 flex w-full gap-2">
                       <a
                         href={probeUri}
+                        onClick={handlePaymentLinkClick}
                         className="inline-flex flex-1 items-center justify-center gap-1 rounded-lg bg-slate-900 px-2.5 py-1.5 text-xs font-semibold text-white hover:bg-slate-800"
                       >
                         <Smartphone className="h-3.5 w-3.5" />
@@ -1094,6 +1159,7 @@ export function SafeCashoutStepper({
                       <div className="mt-2 flex w-full gap-2">
                         <a
                           href={remainderUri}
+                          onClick={handlePaymentLinkClick}
                           className="inline-flex flex-1 items-center justify-center gap-1 rounded-lg bg-teal-700 px-2.5 py-1.5 text-xs font-semibold text-white hover:bg-teal-800"
                         >
                           <Smartphone className="h-3.5 w-3.5" />
