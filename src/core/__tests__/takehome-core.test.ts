@@ -3703,9 +3703,11 @@ describe('TakeHome R4 regression suite — plan storage, quote matching, shared 
       let targetReReadAfterFirst = false;
       let ambHookFired = false;
       let inInner = false;
+      const isAllowedTargetKey = (k: string) =>
+        prefix === 'takehome_fact_done_ts_v1:' ? k.startsWith(prefix) && k.endsWith(':0') : k.startsWith(prefix);
       const ambHookStorage: StorageLike = {
         getItem: (k) => {
-          if (!inInner && firstUnsealedStored && k.startsWith(prefix)) {
+          if (!inInner && firstUnsealedStored && isAllowedTargetKey(k)) {
             targetReReadAfterFirst = true;
           }
           if (
@@ -3726,7 +3728,7 @@ describe('TakeHome R4 regression suite — plan storage, quote matching, shared 
           return k in ambHookRaw ? ambHookRaw[k]! : null;
         },
         setItem: (k, v) => {
-          if (!k.startsWith(prefix)) {
+          if (!isAllowedTargetKey(k)) {
             throw new Error('QuotaExceededError');
           }
           ambHookRaw[k] = v;
@@ -3743,6 +3745,9 @@ describe('TakeHome R4 regression suite — plan storage, quote matching, shared 
       expect(ambHookFired).toBe(true);
       expect(ambHookOut.remainderCompletedAt).toBe('2026-12-07T11:04:00.000Z');
       expect(getCompletedFlowTimestamp(ambHookStorage, ambHookRef)).toBe('2026-12-07T11:04:00.000Z');
+      for (const rawVal of Object.values(ambHookRaw)) {
+        expect(rawVal).toContain('2026-12-07t11:04:00.000Z');
+      }
     }
 
     // 11b. R26 Medium #2: Sole 16-hex leaf (`mixRefB`) + residual `:B:${hex16Tie}` branch marker with ZERO 18-hex
@@ -3767,7 +3772,7 @@ describe('TakeHome R4 regression suite — plan storage, quote matching, shared 
     ).toBe(mixRefB);
 
     // 11c. R26 Medium #3: Incomplete enumeration (`key(i)` returning `null` at a valid index OR `length` shrinking
-    // mid-enumeration) when `doneKey` temporarily fails `getItem` MUST fail closed and preserve `11:04`!
+    // mid-enumeration inside `canConfirmKeyAbsentWithoutGetItem`) when `doneKey` temporarily fails `getItem` MUST fail closed!
     for (const mode of ['sparse-null', 'shrink-mid-scan'] as const) {
       const enumErrRef =
         mode === 'sparse-null'
@@ -3778,9 +3783,11 @@ describe('TakeHome R4 regression suite — plan storage, quote matching, shared 
         dummy_first_key: '1',
       };
       let failDoneRead = false;
+      let sawDoneReadThrow = false;
       const enumStorage: StorageLike = {
         getItem: (k) => {
           if (failDoneRead && k === enumDoneKey) {
+            sawDoneReadThrow = true;
             throw new Error('ReadError: transient doneKey failure');
           }
           return k in enumRaw ? enumRaw[k]! : null;
@@ -3795,10 +3802,10 @@ describe('TakeHome R4 regression suite — plan storage, quote matching, shared 
           return Object.keys(enumRaw).length;
         },
         key: (i) => {
-          if (failDoneRead && mode === 'sparse-null' && i === 1) {
+          if (sawDoneReadThrow && mode === 'sparse-null' && i === 1) {
             return null;
           }
-          if (failDoneRead && mode === 'shrink-mid-scan' && i === 0 && 'dummy_first_key' in enumRaw) {
+          if (sawDoneReadThrow && mode === 'shrink-mid-scan' && i === 0 && 'dummy_first_key' in enumRaw) {
             const k0 = Object.keys(enumRaw)[0] ?? null;
             delete enumRaw.dummy_first_key;
             return k0;
@@ -3812,13 +3819,131 @@ describe('TakeHome R4 regression suite — plan storage, quote matching, shared 
         remainderCompletedAt: '2026-12-07T11:04:00.000Z',
       });
       failDoneRead = true;
+      sawDoneReadThrow = false;
       savePlanToStorage(enumStorage, {
         ...doneA,
         probeReference: enumErrRef,
         remainderCompletedAt: '2026-12-07T11:08:00.000Z',
       });
       failDoneRead = false;
+      sawDoneReadThrow = false;
       expect(loadCompletedPlanByRef(enumStorage, enumErrRef)?.remainderCompletedAt).toBe(
+        '2026-12-07T11:04:00.000Z',
+      );
+    }
+
+    // 12a. R27 Medium #1: First-write `ambKey` query interleaving on `shardKey` AND `flowKey` (before any value was
+    // written by the outer `11:08` writer!) MUST re-read target key and preserve the inner writer's `11:04`!
+    for (const mode of ['shard-only', 'flow-only'] as const) {
+      const firstAmbRef =
+        mode === 'shard-only'
+          ? '5ZWj7a1f8tWkjBESHKgrLmXshuXxqeY9SYcfbshpAqPp'
+          : '5ZWj7a1f8tWkjBESHKgrLmXshuXxqeY9SYcfbshpAqPq';
+      const firstAmbRaw: Record<string, string> = {};
+      let sawTargetInitialRead = false;
+      let firstAmbHookFired = false;
+      let inInnerFirst = false;
+      const isAllowedFirst = (k: string) =>
+        mode === 'shard-only'
+          ? k.startsWith('takehome_fact_done_ts_v1:') && k.endsWith(':0')
+          : k.startsWith('takehome_completed_flow_v1:');
+      const firstAmbStorage: StorageLike = {
+        getItem: (k) => {
+          if (!inInnerFirst && isAllowedFirst(k)) {
+            sawTargetInitialRead = true;
+          }
+          if (
+            !inInnerFirst &&
+            !firstAmbHookFired &&
+            sawTargetInitialRead &&
+            k === `takehome_fact_ambiguous_v1:${firstAmbRef}`
+          ) {
+            firstAmbHookFired = true;
+            inInnerFirst = true;
+            savePlanToStorage(firstAmbStorage, {
+              ...doneA,
+              probeReference: firstAmbRef,
+              remainderCompletedAt: '2026-12-07T11:04:00.000Z',
+            });
+            inInnerFirst = false;
+          }
+          return k in firstAmbRaw ? firstAmbRaw[k]! : null;
+        },
+        setItem: (k, v) => {
+          if (!isAllowedFirst(k)) {
+            throw new Error('QuotaExceededError');
+          }
+          firstAmbRaw[k] = v;
+        },
+        get length() {
+          return Object.keys(firstAmbRaw).length;
+        },
+        key: (i) => Object.keys(firstAmbRaw)[i] ?? null,
+      };
+      const firstAmbRes = savePlanToStorage(firstAmbStorage, { ...doneA, probeReference: firstAmbRef });
+      expect(firstAmbHookFired).toBe(true);
+      expect(firstAmbRes.remainderCompletedAt).toBe('2026-12-07T11:04:00.000Z');
+      expect(getCompletedFlowTimestamp(firstAmbStorage, firstAmbRef)).toBe('2026-12-07T11:04:00.000Z');
+    }
+
+    // 12b. R27 Medium #2: When `planKey` or `doneKey` stabilize loop exhausts all 8 retries without stabilizing
+    // (and an earlier `11:04` lands during the 8th rebuild), outer writer MUST skip writing instead of overwriting `11:04`!
+    for (const prefix of ['takehome_completed_plan_v1:', 'takehome_done_plan_v6:'] as const) {
+      const spinRef =
+        prefix === 'takehome_completed_plan_v1:'
+          ? '5ZWj7a1f8tWkjBESHKgrLmXshuXxqeY9SYcfbshpAqPr'
+          : '5ZWj7a1f8tWkjBESHKgrLmXshuXxqeY9SYcfbshpAqPs';
+      const spinTargetKey =
+        prefix === 'takehome_completed_plan_v1:'
+          ? `takehome_completed_plan_v1:${spinRef}`
+          : buildDonePlanSlotKey(swapRoute.routeKey, '3000000000', spinRef);
+      const spinRaw: Record<string, string> = {};
+      let targetReads = 0;
+      let armedForRebuildMutation = false;
+      let spinCount = 0;
+      const spinStorage: StorageLike = {
+        getItem: (k) => {
+          if (k === spinTargetKey) {
+            targetReads += 1;
+            if (targetReads >= 2 && spinCount < 8) {
+              spinCount += 1;
+              armedForRebuildMutation = true;
+              // Return a distinct valid plan on each verify check so all 8 spins observe instability:
+              const syntheticSec = String(50 - spinCount).padStart(2, '0');
+              const mutated = JSON.stringify({
+                ...doneA,
+                probeReference: spinRef,
+                remainderCompletedAt: `2026-12-07t11:09:${syntheticSec}.000Z`,
+              });
+              spinRaw[spinTargetKey] = mutated;
+              return mutated;
+            }
+          }
+          if (armedForRebuildMutation && spinCount === 8 && k.startsWith('takehome_fact_attested_v1:')) {
+            armedForRebuildMutation = false;
+            spinRaw[spinTargetKey] = JSON.stringify({
+              ...doneA,
+              probeReference: spinRef,
+              remainderCompletedAt: '2026-12-07t11:04:00.000Z',
+            });
+          }
+          return k in spinRaw ? spinRaw[k]! : null;
+        },
+        setItem: (k, v) => {
+          if (k !== spinTargetKey) {
+            throw new Error('QuotaExceededError');
+          }
+          spinRaw[k] = v;
+        },
+        get length() {
+          return Object.keys(spinRaw).length;
+        },
+        key: (i) => Object.keys(spinRaw)[i] ?? null,
+      };
+      savePlanToStorage(spinStorage, { ...doneA, probeReference: spinRef });
+      expect(spinCount).toBe(8);
+      targetReads = 100;
+      expect(loadCompletedPlanByRef(spinStorage, spinRef)?.remainderCompletedAt).toBe(
         '2026-12-07T11:04:00.000Z',
       );
     }
