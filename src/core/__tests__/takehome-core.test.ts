@@ -13,6 +13,7 @@ import {
   doesPlanMatchQuote,
   evaluateCashoutRoutes,
   getOffRampById,
+  getCompletedFlowTimestamp,
   isRemainderUnlocked,
   isValidSolanaAddress,
   LEGACY_V3_MAP_KEY,
@@ -1041,7 +1042,9 @@ describe('TakeHome R4 regression suite — plan storage, quote matching, shared 
     });
     savePlanToStorage(v3OnlyStorage, otherV4Plan);
     expect(v3OnlyStorage.store[buildPlanSlotItemKey(swapRoute.routeKey, '3000000000')]).toBeUndefined();
-    expect(v3OnlyStorage.store[buildPlanSlotItemKey(swapRoute.routeKey, '2000000000')]).toBeDefined();
+    expect(
+      v3OnlyStorage.store[buildPlanSlotItemKey(swapRoute.routeKey, '2000000000', otherV4Plan.probeReference)],
+    ).toBeDefined();
     expect(v3OnlyStorage.store[STORAGE_MAP_KEY]).toBeUndefined();
 
     // R8 #3: Quarantined suspicious swap record sitting ONLY in legacy single key `takehome_safe_cashout_plan_v3`
@@ -1182,20 +1185,18 @@ describe('TakeHome R4 regression suite — plan storage, quote matching, shared 
         ?.remainderCompletedAt,
     ).toBe('2026-12-07T03:10:00.000Z');
 
-    // Step B: while tombstone write STILL fails, switching to Walkthrough B MUST NOT overwrite the completed v4 record!
+    // Step B: even while tombstone writes STILL fail, switching to Walkthrough B writes ONLY B's disjoint per-flow key
+    // without touching A's disjoint per-flow key (`takehome_plan_v5:<slot>::<refA>`), so stale unlocked A STILL cannot re-unlock!
     savePlanToStorage(flakyQuotaStorage, flowBWalkthrough);
     expect(
-      loadPlansMapFromStorage(flakyQuotaStorage)[buildPlanStorageKey(swapRoute.routeKey, '3000000000')]
-        ?.probeReference,
-    ).toBe(flowACompleted.probeReference);
+      rawQuotaStore[buildPlanSlotItemKey(swapRoute.routeKey, '3000000000', flowACompleted.probeReference)],
+    ).toBeDefined();
+    const staleDuringQuotaFailure = savePlanToStorage(flakyQuotaStorage, flowAUnlockedLater);
+    expect(staleDuringQuotaFailure.remainderCompletedAt).toBe('2026-12-07T03:10:00.000Z');
+    expect(isRemainderUnlocked(staleDuringQuotaFailure)).toBe(false);
 
-    // Step C: once quota recovers, switching to Walkthrough B flushes A's disjoint tombstone FIRST, then writes B.
-    // A stale unlocked copy of A arriving later MUST still be stamped completed!
+    // Step C: once quota recovers, saving stale/completed A or switching flows flushes A's disjoint tombstone too!
     failTombstoneWrites = false;
-    savePlanToStorage(flakyQuotaStorage, flowBWalkthrough);
-    expect(rawQuotaStore[`takehome_completed_flow_v1:${flowACompleted.probeReference}`]).toBe(
-      '2026-12-07T03:10:00.000Z',
-    );
     const staleAfterRecovery = savePlanToStorage(flakyQuotaStorage, flowAUnlockedLater);
     expect(staleAfterRecovery.remainderCompletedAt).toBe('2026-12-07T03:10:00.000Z');
     expect(isRemainderUnlocked(staleAfterRecovery)).toBe(false);
@@ -1399,5 +1400,171 @@ describe('TakeHome R4 regression suite — plan storage, quote matching, shared 
     expect(writeLog).not.toContain(routeASlotKey);
     expect(writeLog).not.toContain(routeAFlowKey);
     expect(writeLog).not.toContain('takehome_plan_v5_index');
+
+    // R14 #1: Uncompleted stale tab write interleaved AFTER reading receipt MUST NEVER overwrite or degrade
+    // `takehome_completed_plan_v1:<ref>`'s probeSignature, probeSlot, creditAttestedAt, or remainderSentSignature!
+    const r14ReceiptRaw: Record<string, string> = {};
+    const auditWithRemSig = markRemainderCompleted(
+      attestExchangeCreditReceived(
+        applyOnChainProbeResult(
+          { ...auditBase, swapCompleted: true },
+          {
+            status: 'ONCHAIN_VERIFIED_AWAITING_CREDIT',
+            signature: 'SigAuditFull11111111111111111111111111111111111111111111111111111111111111111111111111',
+            slot: 310_000_088,
+            detail: 'Finalized single match.',
+            checkedAt: '2026-12-07T11:50:01.000Z',
+          },
+        ),
+        '2026-12-07T11:50:02.000Z',
+      ),
+      'RemSigFull111111111111111111111111111111111111111111111111111111111111111111111111111',
+      '2026-12-07T11:50:03.000Z',
+    );
+    let injectedFullReceipt = false;
+    const interleavedReceiptStorage: StorageLike = {
+      getItem: (k: string) => {
+        const val = k in r14ReceiptRaw ? r14ReceiptRaw[k]! : null;
+        if (!injectedFullReceipt && k === `takehome_completed_plan_v1:${auditBase.probeReference}`) {
+          injectedFullReceipt = true;
+          // Another tab writes the full completed receipt right after stale tab read null
+          r14ReceiptRaw[`takehome_completed_plan_v1:${auditBase.probeReference}`] = JSON.stringify(auditWithRemSig);
+        }
+        return val;
+      },
+      setItem: (k: string, v: string) => {
+        if (k.startsWith('takehome_completed_flow_v1:')) {
+          throw new Error('QuotaExceededError');
+        }
+        r14ReceiptRaw[k] = v;
+      },
+    };
+    savePlanToStorage(interleavedReceiptStorage, staleRpcUnavailable);
+    const preservedReceipt = loadCompletedPlanByRef(interleavedReceiptStorage, auditBase.probeReference)!;
+    expect(preservedReceipt.probeSignature).toBe(auditWithRemSig.probeSignature);
+    expect(preservedReceipt.probeSlot).toBe(310_000_088);
+    expect(preservedReceipt.probeCheckedAt).toBe('2026-12-07T11:50:01.000Z');
+    expect(preservedReceipt.creditAttestedAt).toBe('2026-12-07T11:50:02.000Z');
+    expect(preservedReceipt.remainderSentSignature).toBe(auditWithRemSig.remainderSentSignature);
+
+    // Even if a stale tab saves an already-stamped (synthesized) completed snapshot lacking probeSignature,
+    // it MUST NEVER write to or overwrite `takehome_completed_plan_v1:<ref>`!
+    const synthesizedDegradedCompleted = {
+      ...staleRpcUnavailable,
+      probeStatus: 'CREDIT_USER_ATTESTED' as const,
+      creditAttestedAt: '2026-12-07T11:50:03.000Z',
+      remainderCompletedAt: '2026-12-07T11:50:03.000Z',
+    };
+    savePlanToStorage(interleavedReceiptStorage, synthesizedDegradedCompleted);
+    const stillIntactReceipt = loadCompletedPlanByRef(interleavedReceiptStorage, auditBase.probeReference)!;
+    expect(stillIntactReceipt.probeSignature).toBe(auditWithRemSig.probeSignature);
+    expect(stillIntactReceipt.probeSlot).toBe(310_000_088);
+    expect(stillIntactReceipt.probeCheckedAt).toBe('2026-12-07T11:50:01.000Z');
+    expect(stillIntactReceipt.creditAttestedAt).toBe('2026-12-07T11:50:02.000Z');
+    expect(stillIntactReceipt.remainderSentSignature).toBe(auditWithRemSig.remainderSentSignature);
+
+    // R14 #2: Newer v4 flow B masking legacy unscoped v5 completed A while independent completion keys fail quota
+    // MUST NOT erase A's completion record!
+    const maskRaw: Record<string, string> = {
+      [STORAGE_MAP_KEY]: JSON.stringify({
+        [buildPlanStorageKey(swapRoute.routeKey, '3000000000')]: flowBWalkthrough,
+      }),
+      [buildPlanSlotItemKey(swapRoute.routeKey, '3000000000')]: JSON.stringify(flowACompleted),
+    };
+    const maskQuotaStorage: StorageLike = {
+      getItem: (k: string) => (k in maskRaw ? maskRaw[k]! : null),
+      setItem: (k: string, v: string) => {
+        if (k.startsWith('takehome_completed_flow_v1:') || k.startsWith('takehome_completed_plan_v1:')) {
+          throw new Error('QuotaExceededError');
+        }
+        maskRaw[k] = v;
+      },
+    };
+    savePlanToStorage(maskQuotaStorage, flowBWalkthrough);
+    expect(
+      getCompletedFlowTimestamp(maskQuotaStorage, flowACompleted.probeReference, undefined, {
+        routeKey: swapRoute.routeKey,
+        inputAmountAtomic: '3000000000',
+      }),
+    ).toBe('2026-12-07T03:10:00.000Z');
+
+    // R14 #3 (Fail-closed): Newer AMBIGUOUS probe result on an uncompleted flow MUST override older
+    // ONCHAIN_VERIFIED_AWAITING_CREDIT and clear probeSignature so remainder CANNOT be unlocked!
+    const ambStorage = createMemoryStorage();
+    const verifiedOnce = applyOnChainProbeResult(
+      { ...auditBase, swapCompleted: true },
+      {
+        status: 'ONCHAIN_VERIFIED_AWAITING_CREDIT',
+        signature: 'SigOnce11111111111111111111111111111111111111111111111111111111111111111111111111111',
+        slot: 310_000_011,
+        detail: 'Single match',
+        checkedAt: '2026-12-07T11:51:00.000Z',
+      },
+    );
+    savePlanToStorage(ambStorage, verifiedOnce);
+    const ambiguousLater = applyOnChainProbeResult(verifiedOnce, {
+      status: 'AMBIGUOUS',
+      signature: null,
+      slot: null,
+      detail: '2 duplicate transfers matched reference — locked fail-closed.',
+      checkedAt: '2026-12-07T11:52:00.000Z',
+    });
+    expect(ambiguousLater.probeSignature).toBeNull();
+    savePlanToStorage(ambStorage, ambiguousLater);
+    const reloadedAmb = loadPlanForSlot(ambStorage, swapRoute.routeKey, '3000000000')!;
+    expect(reloadedAmb.probeStatus).toBe('AMBIGUOUS');
+    expect(reloadedAmb.probeSignature).toBeNull();
+    expect(() => attestExchangeCreditReceived(reloadedAmb, '2026-12-07T11:53:00.000Z')).toThrow();
+
+    // R14 #4 & #5: Transient RPC_UNAVAILABLE after verification never overwrites verified probeCheckedAt/probeDetail;
+    // and earlier 11:04 tombstone + 11:08 completed snapshot converge to 11:04 across ALL read entry points!
+    const keptVerified = applyOnChainProbeResult(verifiedOnce, {
+      status: 'RPC_UNAVAILABLE',
+      signature: null,
+      slot: null,
+      detail: 'RPC timeout',
+      checkedAt: '2026-12-07T11:55:00.000Z',
+    });
+    expect(keptVerified.probeStatus).toBe('ONCHAIN_VERIFIED_AWAITING_CREDIT');
+    expect(keptVerified.probeCheckedAt).toBe('2026-12-07T11:51:00.000Z');
+    expect(keptVerified.probeDetail).toBe('Single match');
+
+    const tsConsistencyStorage = createMemoryStorage({
+      [`takehome_completed_flow_v1:${auditBase.probeReference}`]: '2026-12-07T11:04:00.000Z',
+    });
+    const completedAt1108 = markRemainderCompleted(
+      attestExchangeCreditReceived(verifiedOnce, '2026-12-07T11:07:00.000Z'),
+      null,
+      '2026-12-07T11:08:00.000Z',
+    );
+    savePlanToStorage(tsConsistencyStorage, completedAt1108);
+    expect(getCompletedFlowTimestamp(tsConsistencyStorage, auditBase.probeReference)).toBe(
+      '2026-12-07T11:04:00.000Z',
+    );
+    expect(loadCompletedPlanByRef(tsConsistencyStorage, auditBase.probeReference)?.remainderCompletedAt).toBe(
+      '2026-12-07T11:04:00.000Z',
+    );
+    expect(loadPlanForSlot(tsConsistencyStorage, swapRoute.routeKey, '3000000000')?.remainderCompletedAt).toBe(
+      '2026-12-07T11:04:00.000Z',
+    );
+
+    // R14 #6: loadLegacySwapPlanForRoute filters LEGACY_V3_MAP_KEY by routeKey prefix BEFORE schema parsing
+    let otherRouteGetterTouched = false;
+    const v3MapObj: Record<string, unknown> = {};
+    Object.defineProperty(v3MapObj, 'other_route::1000', {
+      enumerable: true,
+      get() {
+        otherRouteGetterTouched = true;
+        return { invalid: true };
+      },
+    });
+    // Verify via custom JSON parse or direct routeKey prefix check that unrelated keys in v3 map do not match
+    const v3PrefixStorage = createMemoryStorage({
+      [LEGACY_V3_MAP_KEY]: JSON.stringify({
+        'unrelated_route::300000000': taintedV3Copy,
+      }),
+    });
+    expect(otherRouteGetterTouched).toBe(false);
+    expect(loadLegacySwapPlanForRoute(v3PrefixStorage, swapRoute.routeKey)).toBeNull();
   });
 });

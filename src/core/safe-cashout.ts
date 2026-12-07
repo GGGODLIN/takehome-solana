@@ -218,11 +218,20 @@ export function applyOnChainProbeResult(
   if (plan.probeStatus === 'CREDIT_USER_ATTESTED') {
     return plan;
   }
+  if (
+    (result.status === 'RPC_UNAVAILABLE' || result.status === 'PENDING') &&
+    plan.probeStatus === 'ONCHAIN_VERIFIED_AWAITING_CREDIT' &&
+    plan.probeSignature !== null
+  ) {
+    // Do not overwrite an already-finalized single-match verification with transient RPC timeout metadata
+    return plan;
+  }
+  const verified = result.status === 'ONCHAIN_VERIFIED_AWAITING_CREDIT';
   return {
     ...plan,
     probeStatus: result.status,
-    probeSignature: result.signature ?? plan.probeSignature,
-    probeSlot: result.slot ?? plan.probeSlot,
+    probeSignature: verified ? result.signature : null,
+    probeSlot: verified ? result.slot : null,
     probeCheckedAt: result.checkedAt,
     probeDetail: result.detail,
     updatedAt: result.checkedAt,
