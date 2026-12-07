@@ -785,4 +785,63 @@ describe('TakeHomeApp + SafeCashoutStepper route-switch remount & tombstone regr
     expect(refState?.probeStatus).toBe('AMBIGUOUS');
     expect(refState?.remainderCompletedAt).toBeNull();
   });
+
+  it('tears down Flow A Open Wallet link on StorageEvent even when Flow A draft failed quota and only takehome_fact_ambiguous_v1 exists while slot moved to Flow B', async () => {
+    const receipt = buildFixtureReceipt();
+    const okxRoute = receipt.rankedRoutes.find((r) => r.exchangeId === 'okex')!;
+
+    const step2FlowA = createSafeCashoutPlan({
+      planId: 'plan-r17-amb-fact-only',
+      mode: 'real',
+      route: okxRoute,
+      inputAmount: 500,
+      swapAmountConfirmedByUser: true,
+      totalSellAmount: 500,
+      depositAddress: DEPOSIT_ADDR,
+      probeReference: PROBE_REF_A,
+      remainderReference: REM_REF_A,
+      nowIso: '2026-12-07T11:50:00.000Z',
+    });
+    savePlanToStorage(window.localStorage, step2FlowA);
+
+    await act(async () => {
+      root.render(React.createElement(TakeHomeApp, { initialReceipt: receipt }));
+    });
+    expect(container.querySelectorAll('a[href^="solana:"]').length).toBe(1);
+
+    // Simulate Flow A's draft record being missing/evicted while ONLY `takehome_fact_ambiguous_v1:<refA>` succeeded,
+    // and the slot moved to Flow B!
+    window.localStorage.clear();
+    window.localStorage.setItem(
+      `takehome_fact_ambiguous_v1:${PROBE_REF_A}`,
+      JSON.stringify({
+        checkedAt: '2026-12-07T11:51:00.000Z',
+        detail: 'Fact-only AMBIGUOUS lock after draft quota eviction.',
+      }),
+    );
+    const flowB = createSafeCashoutPlan({
+      planId: 'plan-r17-flow-b-after-evict',
+      mode: 'simulated_walkthrough',
+      route: okxRoute,
+      inputAmount: 500,
+      swapAmountConfirmedByUser: true,
+      totalSellAmount: 500,
+      depositAddress: DEPOSIT_ADDR,
+      probeReference: PROBE_REF_B,
+      remainderReference: REM_REF_B,
+      nowIso: '2026-12-07T11:52:00.000Z',
+    });
+    savePlanToStorage(window.localStorage, flowB);
+
+    await act(async () => {
+      window.dispatchEvent(
+        new StorageEvent('storage', {
+          key: `takehome_fact_ambiguous_v1:${PROBE_REF_A}`,
+        }),
+      );
+    });
+
+    expect(container.querySelectorAll('a[href^="solana:"]').length).toBe(0);
+    expect(container.textContent).toContain('Fact-only AMBIGUOUS lock after draft quota eviction.');
+  });
 });

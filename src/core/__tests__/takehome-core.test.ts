@@ -22,6 +22,7 @@ import {
   LEGACY_V3_MAP_KEY,
   loadCompletedPlanByRef,
   loadLegacySwapPlanForRoute,
+  loadPlanForReference,
   loadPlanForSlot,
   loadPlansMapFromStorage,
   markRemainderCompleted,
@@ -1869,5 +1870,193 @@ describe('TakeHome R4 regression suite — plan storage, quote matching, shared 
       [`takehome_plan_v5:${shorthandSlot}`]: JSON.stringify(v3SwapUnlocked),
     });
     expect(loadPlansMapFromStorage(twoMethodShorthandStorage)[shorthandSlot]?.planId).toBe(v3SwapUnlocked.planId);
+
+    // R17 High #1 + Verifier #11 (48-bit 16-ary hex prefix trie):
+    // Test BOTH 16-minute delta (`11:01:00.000Z` vs `11:17:00.000Z`) AND 16-ms delta (`11:01:00.000Z` vs `11:01:00.016Z`)
+    // where two concurrent workers both execute full `savePlanToStorage` from an empty read snapshot (buffered writes committed
+    // in early -> late order so every shared key is overwritten by the late worker). Earlier timestamps MUST survive 100%!
+    for (const [earlyCheck, earlyAtt, earlyDone, lateCheck, lateAtt, lateDone] of [
+      [
+        '2026-12-07T11:01:00.000Z',
+        '2026-12-07T11:01:01.000Z',
+        '2026-12-07T11:01:02.000Z',
+        '2026-12-07T11:17:00.000Z',
+        '2026-12-07T11:17:01.000Z',
+        '2026-12-07T11:17:02.000Z',
+      ],
+      [
+        '2026-12-07T11:01:00.000Z',
+        '2026-12-07T11:01:01.000Z',
+        '2026-12-07T11:01:02.000Z',
+        '2026-12-07T11:01:00.016Z',
+        '2026-12-07T11:01:01.016Z',
+        '2026-12-07T11:01:02.016Z',
+      ],
+    ] as const) {
+      const earlyPlan = markRemainderCompleted(
+        attestExchangeCreditReceived(
+          applyOnChainProbeResult(
+            { ...auditBase, swapCompleted: true },
+            {
+              status: 'ONCHAIN_VERIFIED_AWAITING_CREDIT',
+              signature: auditWithRemSig.probeSignature,
+              slot: 310_000_088,
+              detail: 'Early proof',
+              checkedAt: earlyCheck,
+            },
+          ),
+          earlyAtt,
+        ),
+        auditWithRemSig.remainderSentSignature,
+        earlyDone,
+      );
+      const latePlan = markRemainderCompleted(
+        attestExchangeCreditReceived(
+          applyOnChainProbeResult(
+            { ...auditBase, swapCompleted: true },
+            {
+              status: 'ONCHAIN_VERIFIED_AWAITING_CREDIT',
+              signature: auditWithRemSig.probeSignature,
+              slot: 310_000_088,
+              detail: 'Late proof',
+              checkedAt: lateCheck,
+            },
+          ),
+          lateAtt,
+        ),
+        null,
+        lateDone,
+      );
+
+      // Both workers read from their own isolated snapshot (before the other commits) and buffer writes,
+      // then commit early writes followed by late writes onto shared disk!
+      const worker1Buf: Record<string, string> = {};
+      const worker2Buf: Record<string, string> = {};
+      savePlanToStorage(
+        { getItem: (k) => worker1Buf[k] ?? null, setItem: (k, v) => { worker1Buf[k] = v; } },
+        earlyPlan,
+      );
+      savePlanToStorage(
+        { getItem: (k) => worker2Buf[k] ?? null, setItem: (k, v) => { worker2Buf[k] = v; } },
+        latePlan,
+      );
+      const committedShared = createMemoryStorage({ ...worker1Buf, ...worker2Buf });
+      const recoveredTrie = loadCompletedPlanByRef(committedShared, auditBase.probeReference)!;
+      expect(recoveredTrie.probeCheckedAt).toBe(earlyCheck);
+      expect(recoveredTrie.creditAttestedAt).toBe(earlyAtt);
+      expect(recoveredTrie.remainderCompletedAt).toBe(earlyDone);
+      expect(recoveredTrie.remainderSentSignature).toBe(auditWithRemSig.remainderSentSignature);
+    }
+
+    // R17 High #3: AMBIGUOUS persisted right AFTER pre-check and right BEFORE first completion-key write
+    // MUST still lock the flow as AMBIGUOUS (never returning CREDIT_USER_ATTESTED or non-null completion)!
+    const ambRaceRaw: Record<string, string> = {};
+    let injectedAmbBeforeFirstDoneWrite = false;
+    const ambPreWriteRaceStorage: StorageLike = {
+      getItem: (k) => (k in ambRaceRaw ? ambRaceRaw[k]! : null),
+      setItem: (k, v) => {
+        if (
+          !injectedAmbBeforeFirstDoneWrite &&
+          (k.startsWith('takehome_completed_') || k.startsWith('takehome_fact_done_ts_v1:') || k.startsWith('takehome_done_plan_v6:'))
+        ) {
+          injectedAmbBeforeFirstDoneWrite = true;
+          ambRaceRaw[`takehome_fact_ambiguous_v1:${auditBase.probeReference}`] = JSON.stringify({
+            checkedAt: '2026-12-07T11:51:30.000Z',
+            detail: 'Concurrent AMBIGUOUS landed before first completion write',
+          });
+        }
+        ambRaceRaw[k] = v;
+      },
+    };
+    const ambRaceRes = savePlanToStorage(ambPreWriteRaceStorage, completedAt1108);
+    expect(ambRaceRes.probeStatus).toBe('AMBIGUOUS');
+    expect(ambRaceRes.remainderCompletedAt).toBeNull();
+    expect(getCompletedFlowTimestamp(ambPreWriteRaceStorage, auditBase.probeReference)).toBeNull();
+    const refAfterAmbRace = loadPlanForReference(
+      ambPreWriteRaceStorage,
+      swapRoute.routeKey,
+      '3000000000',
+      auditBase.probeReference,
+      undefined,
+      auditBase,
+    );
+    expect(refAfterAmbRace?.probeStatus).toBe('AMBIGUOUS');
+    expect(refAfterAmbRace?.remainderCompletedAt).toBeNull();
+
+    // R17 Medium #1: Saving verified Step-2 snapshot FIRST, then applying `11:04` bare tombstone and saving it,
+    // MUST NOT persist `11:04` as a real attestation fact; saving real `11:07` attestation later MUST yield `11:07`!
+    const verifiedThenBareStorage = createMemoryStorage();
+    savePlanToStorage(verifiedThenBareStorage, verifiedOnce);
+    verifiedThenBareStorage.store[`takehome_completed_flow_v1:${auditBase.probeReference}`] = '2026-12-07T11:04:00.000Z';
+    const stampedWithProof = applyCompletedTombstone(verifiedOnce, {}, verifiedThenBareStorage)!;
+    expect(stampedWithProof.probeSignature).toBe(verifiedOnce.probeSignature);
+    savePlanToStorage(verifiedThenBareStorage, stampedWithProof);
+    savePlanToStorage(verifiedThenBareStorage, completedAt1108);
+    expect(loadCompletedPlanByRef(verifiedThenBareStorage, auditBase.probeReference)?.creditAttestedAt).toBe(
+      '2026-12-07T11:07:00.000Z',
+    );
+
+    // R17 Medium #2: When ONLY `done_plan_v6` succeeds (global keys, `activeRefKey`, AND `takehome_plan_v5_index` ALL fail quota!),
+    // ALL FOUR entry points MUST STILL return `11:08` on BOTH enumerable Storage AND 2-method StorageLike!
+    for (const enumerable of [true, false]) {
+      const strictDoneRaw: Record<string, string> = {};
+      const strictDoneOnlyStorage: StorageLike = enumerable
+        ? {
+            getItem: (k) => (k in strictDoneRaw ? strictDoneRaw[k]! : null),
+            setItem: (k, v) => {
+              if (!k.startsWith('takehome_done_plan_v6:')) throw new Error('QuotaExceededError');
+              strictDoneRaw[k] = v;
+            },
+            get length() {
+              return Object.keys(strictDoneRaw).length;
+            },
+            key: (i) => Object.keys(strictDoneRaw)[i] ?? null,
+          }
+        : {
+            getItem: (k) => (k in strictDoneRaw ? strictDoneRaw[k]! : null),
+            setItem: (k, v) => {
+              if (!k.startsWith('takehome_done_plan_v6:')) throw new Error('QuotaExceededError');
+              strictDoneRaw[k] = v;
+            },
+          };
+      savePlanToStorage(strictDoneOnlyStorage, completedAt1108);
+      expect(getCompletedFlowTimestamp(strictDoneOnlyStorage, auditBase.probeReference)).toBe(
+        '2026-12-07T11:08:00.000Z',
+      );
+      expect(loadCompletedPlanByRef(strictDoneOnlyStorage, auditBase.probeReference)?.remainderCompletedAt).toBe(
+        '2026-12-07T11:08:00.000Z',
+      );
+      expect(applyCompletedTombstone(auditBase, {}, strictDoneOnlyStorage)?.remainderCompletedAt).toBe(
+        '2026-12-07T11:08:00.000Z',
+      );
+      expect(loadPlanForSlot(strictDoneOnlyStorage, swapRoute.routeKey, '3000000000')?.remainderCompletedAt).toBe(
+        '2026-12-07T11:08:00.000Z',
+      );
+    }
+
+    // R17 Medium #3 + Verifier #14: Even when Flow A is STILL UNCOMPLETED (`11:00`), once Flow B is started (`11:20`),
+    // a stale tab saving an uncompleted Flow A draft with a newer `updatedAt` (`11:30`) MUST NOT steal `activeRefKey` from B!
+    // And legacy v4 holding an A draft with newer `updatedAt` MUST agree with `loadPlanForSlot` returning Flow B!
+    const uncompletedPointerStorage = createMemoryStorage({
+      [STORAGE_MAP_KEY]: JSON.stringify({
+        [buildPlanStorageKey(swapRoute.routeKey, '3000000000')]: {
+          ...auditBase,
+          updatedAt: '2026-12-07T11:40:00.000Z',
+        },
+      }),
+    });
+    savePlanToStorage(uncompletedPointerStorage, { ...auditBase, updatedAt: '2026-12-07T11:00:00.000Z' });
+    savePlanToStorage(uncompletedPointerStorage, { ...flowBWalkthrough, updatedAt: '2026-12-07T11:20:00.000Z' });
+    savePlanToStorage(uncompletedPointerStorage, { ...auditBase, updatedAt: '2026-12-07T11:30:00.000Z' });
+    expect(
+      uncompletedPointerStorage.store[`takehome_active_ref_v1:${buildPlanStorageKey(swapRoute.routeKey, '3000000000')}`],
+    ).toBe(flowBWalkthrough.probeReference);
+    expect(loadPlanForSlot(uncompletedPointerStorage, swapRoute.routeKey, '3000000000')?.probeReference).toBe(
+      flowBWalkthrough.probeReference,
+    );
+    expect(
+      loadPlansMapFromStorage(uncompletedPointerStorage)[buildPlanStorageKey(swapRoute.routeKey, '3000000000')]
+        ?.probeReference,
+    ).toBe(flowBWalkthrough.probeReference);
   });
 });

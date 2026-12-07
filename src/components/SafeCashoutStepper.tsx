@@ -30,7 +30,6 @@ import {
   doesPlanMatchQuote,
   FIAT_CORRIDORS,
   formatAtomicToDecimal,
-  getCompletedFlowTimestamp,
   isRemainderUnlocked,
   isValidSolanaAddress,
   loadLegacySwapPlanForRoute,
@@ -174,58 +173,47 @@ export function SafeCashoutStepper({
       if (!target) return false;
       if (target.remainderCompletedAt !== null) return true;
       const storage = getSafeLocalStorage();
-      const completedAt = getCompletedFlowTimestamp(storage, target.probeReference, completedFlowsRef.current, {
-        routeKey: target.routeKey,
-        inputAmountAtomic: target.inputAmountAtomic,
-      });
-      // Query THIS exact `probeReference` directly so even if another tab already switched the slot's
-      // active pointer to a newer flow B, Flow A's own AMBIGUOUS lock or completion is still enforced!
+      // Single atomic per-reference lookup (with `target` as fallback so even if A's draft hit quota
+      // and only `takehome_fact_ambiguous_v1:<ref>` or a bare tombstone exists, A still locks immediately!)
       const diskRefPlan = loadPlanForReference(
         storage,
         target.routeKey,
         target.inputAmountAtomic,
         target.probeReference,
         completedFlowsRef.current,
+        target,
       );
+      if (!diskRefPlan) return false;
 
-      if (!completedAt) {
-        if (diskRefPlan && diskRefPlan.probeStatus === 'AMBIGUOUS') {
-          const key = buildPlanStorageKey(diskRefPlan.routeKey, diskRefPlan.inputAmountAtomic);
-          if (memoryPlansRef.current[key]?.probeReference === diskRefPlan.probeReference) {
-            memoryPlansRef.current[key] = diskRefPlan;
-          }
-          setPlan((prev) =>
-            prev && prev.probeReference === diskRefPlan.probeReference && prev.remainderCompletedAt === null
-              ? diskRefPlan
-              : prev,
-          );
-          return true;
+      if (diskRefPlan.remainderCompletedAt !== null) {
+        recordCompletedFlow(completedFlowsRef.current, diskRefPlan);
+        const key = buildPlanStorageKey(diskRefPlan.routeKey, diskRefPlan.inputAmountAtomic);
+        if (!memoryPlansRef.current[key] || memoryPlansRef.current[key]?.probeReference === diskRefPlan.probeReference) {
+          memoryPlansRef.current[key] =
+            selectPreferredPlan(diskRefPlan, memoryPlansRef.current[key] ?? null) ?? diskRefPlan;
         }
-        return false;
+        setPlan((prev) =>
+          prev && prev.probeReference === diskRefPlan.probeReference && prev.remainderCompletedAt === null
+            ? diskRefPlan
+            : prev,
+        );
+        return true;
       }
 
-      const tombstones: CompletedFlowsMap = {
-        ...completedFlowsRef.current,
-        [target.probeReference]: completedAt,
-      };
-      const stampedLocal = applyCompletedTombstone(target, tombstones, storage);
-      const richCompleted =
-        diskRefPlan && diskRefPlan.probeReference === target.probeReference
-          ? selectPreferredPlan(diskRefPlan, stampedLocal)
-          : stampedLocal;
-      if (!richCompleted || richCompleted.remainderCompletedAt === null) return false;
-      recordCompletedFlow(completedFlowsRef.current, richCompleted);
-      const key = buildPlanStorageKey(richCompleted.routeKey, richCompleted.inputAmountAtomic);
-      if (!memoryPlansRef.current[key] || memoryPlansRef.current[key]?.probeReference === richCompleted.probeReference) {
-        memoryPlansRef.current[key] =
-          selectPreferredPlan(richCompleted, memoryPlansRef.current[key] ?? null) ?? richCompleted;
+      if (diskRefPlan.probeStatus === 'AMBIGUOUS') {
+        const key = buildPlanStorageKey(diskRefPlan.routeKey, diskRefPlan.inputAmountAtomic);
+        if (memoryPlansRef.current[key]?.probeReference === diskRefPlan.probeReference) {
+          memoryPlansRef.current[key] = diskRefPlan;
+        }
+        setPlan((prev) =>
+          prev && prev.probeReference === diskRefPlan.probeReference && prev.remainderCompletedAt === null
+            ? diskRefPlan
+            : prev,
+        );
+        return true;
       }
-      setPlan((prev) =>
-        prev && prev.probeReference === richCompleted.probeReference && prev.remainderCompletedAt === null
-          ? richCompleted
-          : prev,
-      );
-      return true;
+
+      return false;
     },
     [completedFlowsRef, memoryPlansRef],
   );
@@ -686,30 +674,16 @@ export function SafeCashoutStepper({
     setPlan((prev) => {
       if (!prev) return prev;
       const storage = getSafeLocalStorage();
-      const completedAt = getCompletedFlowTimestamp(storage, prev.probeReference, completedFlowsRef.current, {
-        routeKey: prev.routeKey,
-        inputAmountAtomic: prev.inputAmountAtomic,
-      });
       const diskRefPlan = loadPlanForReference(
         storage,
         prev.routeKey,
         prev.inputAmountAtomic,
         prev.probeReference,
         completedFlowsRef.current,
+        prev,
       );
-      if (completedAt) {
-        const tombstones: CompletedFlowsMap = {
-          ...completedFlowsRef.current,
-          [prev.probeReference]: completedAt,
-        };
-        const stamped = applyCompletedTombstone(prev, tombstones, storage);
-        const rich =
-          diskRefPlan && diskRefPlan.probeReference === prev.probeReference
-            ? selectPreferredPlan(diskRefPlan, stamped)
-            : stamped;
-        if (rich && rich.remainderCompletedAt !== null) {
-          return rich;
-        }
+      if (diskRefPlan && diskRefPlan.remainderCompletedAt !== null) {
+        return diskRefPlan;
       }
       if (diskRefPlan && diskRefPlan.probeReference === prev.probeReference) {
         const latestSameFlow = selectPreferredPlan(diskRefPlan, prev);
@@ -735,6 +709,7 @@ export function SafeCashoutStepper({
         prev.inputAmountAtomic,
         prev.probeReference,
         completedFlowsRef.current,
+        prev,
       );
       if (diskRefPlan && diskRefPlan.remainderCompletedAt !== null) {
         return diskRefPlan;
