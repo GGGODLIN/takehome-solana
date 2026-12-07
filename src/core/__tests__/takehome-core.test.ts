@@ -1,7 +1,10 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import {
+  applyCompletedTombstone,
   applyOnChainProbeResult,
   attestExchangeCreditReceived,
+  buildDonePlanSlotKey,
+  buildDraftPlanSlotKey,
   buildPlanSlotItemKey,
   buildPlanStorageKey,
   buildSolanaPayUri,
@@ -25,6 +28,7 @@ import {
   OFFRAMP_REGISTRY,
   parseDecimalToAtomic,
   replayQuoteReceipt,
+  savedPlanV3Schema,
   savePlanToStorage,
   selectPreferredPlan,
   STORAGE_MAP_KEY,
@@ -35,6 +39,7 @@ import {
   type JupiterSwapQuote,
   type MarketSnapshot,
   type ParsedSolanaTxForVerification,
+  type SafeCashoutPlan,
   type StorageLike,
 } from '../index';
 
@@ -1041,9 +1046,9 @@ describe('TakeHome R4 regression suite — plan storage, quote matching, shared 
       nowIso: MOCK_NOW,
     });
     savePlanToStorage(v3OnlyStorage, otherV4Plan);
-    expect(v3OnlyStorage.store[buildPlanSlotItemKey(swapRoute.routeKey, '3000000000')]).toBeUndefined();
+    expect(v3OnlyStorage.store[buildDraftPlanSlotKey(swapRoute.routeKey, '3000000000', PROBE_REF)]).toBeUndefined();
     expect(
-      v3OnlyStorage.store[buildPlanSlotItemKey(swapRoute.routeKey, '2000000000', otherV4Plan.probeReference)],
+      v3OnlyStorage.store[buildDraftPlanSlotKey(swapRoute.routeKey, '2000000000', otherV4Plan.probeReference)],
     ).toBeDefined();
     expect(v3OnlyStorage.store[STORAGE_MAP_KEY]).toBeUndefined();
 
@@ -1189,7 +1194,7 @@ describe('TakeHome R4 regression suite — plan storage, quote matching, shared 
     // without touching A's disjoint per-flow key (`takehome_plan_v5:<slot>::<refA>`), so stale unlocked A STILL cannot re-unlock!
     savePlanToStorage(flakyQuotaStorage, flowBWalkthrough);
     expect(
-      rawQuotaStore[buildPlanSlotItemKey(swapRoute.routeKey, '3000000000', flowACompleted.probeReference)],
+      rawQuotaStore[buildDonePlanSlotKey(swapRoute.routeKey, '3000000000', flowACompleted.probeReference)],
     ).toBeDefined();
     const staleDuringQuotaFailure = savePlanToStorage(flakyQuotaStorage, flowAUnlockedLater);
     expect(staleDuringQuotaFailure.remainderCompletedAt).toBe('2026-12-07T03:10:00.000Z');
@@ -1547,24 +1552,198 @@ describe('TakeHome R4 regression suite — plan storage, quote matching, shared 
     expect(loadPlanForSlot(tsConsistencyStorage, swapRoute.routeKey, '3000000000')?.remainderCompletedAt).toBe(
       '2026-12-07T11:04:00.000Z',
     );
+    // R15 #6b: Real recorded creditAttestedAt (11:07) MUST NOT be overwritten by an earlier bare tombstone (11:04)!
+    expect(loadPlanForSlot(tsConsistencyStorage, swapRoute.routeKey, '3000000000')?.creditAttestedAt).toBe(
+      '2026-12-07T11:07:00.000Z',
+    );
 
-    // R14 #6: loadLegacySwapPlanForRoute filters LEGACY_V3_MAP_KEY by routeKey prefix BEFORE schema parsing
-    let otherRouteGetterTouched = false;
-    const v3MapObj: Record<string, unknown> = {};
-    Object.defineProperty(v3MapObj, 'other_route::1000', {
-      enumerable: true,
-      get() {
-        otherRouteGetterTouched = true;
-        return { invalid: true };
-      },
-    });
-    // Verify via custom JSON parse or direct routeKey prefix check that unrelated keys in v3 map do not match
+    // R14 #6 (Direct safeParse spy): loadLegacySwapPlanForRoute filters LEGACY_V3_MAP_KEY by routeKey prefix BEFORE schema parsing
     const v3PrefixStorage = createMemoryStorage({
       [LEGACY_V3_MAP_KEY]: JSON.stringify({
-        'unrelated_route::300000000': taintedV3Copy,
+        'unrelated_route_1::300000000': taintedV3Copy,
+        'unrelated_route_2::300000000': taintedV3Copy,
+        [`${swapRoute.routeKey}::300000000`]: taintedV3Copy,
       }),
     });
-    expect(otherRouteGetterTouched).toBe(false);
-    expect(loadLegacySwapPlanForRoute(v3PrefixStorage, swapRoute.routeKey)).toBeNull();
+    const safeParseSpy = vi.spyOn(savedPlanV3Schema, 'safeParse');
+    try {
+      const foundLegacy = loadLegacySwapPlanForRoute(v3PrefixStorage, swapRoute.routeKey);
+      expect(foundLegacy?.probeReference).toBe(PROBE_REF);
+      // 0 legacy v3 single key + ONLY 1 matching entry in LEGACY_V3_MAP_KEY (2 unrelated routes skipped!)
+      expect(safeParseSpy).toHaveBeenCalledTimes(1);
+    } finally {
+      safeParseSpy.mockRestore();
+    }
+
+    // R15 #1: Two completed snapshots WITH probeSignature interleaving on `takehome_completed_plan_v1:<ref>`
+    // MUST preserve `remainderSentSignature` and earlier `probeCheckedAt` via disjoint single-fact atomic keys;
+    // AND a `probeAmountAtomic === null` real-mode snapshot lacking probeSignature MUST NOT write a full receipt!
+    const r15InterleaveRaw: Record<string, string> = {};
+    const snapWithoutRemSig = markRemainderCompleted(
+      attestExchangeCreditReceived(
+        applyOnChainProbeResult(
+          { ...auditBase, swapCompleted: true },
+          {
+            status: 'ONCHAIN_VERIFIED_AWAITING_CREDIT',
+            signature: auditWithRemSig.probeSignature,
+            slot: 310_000_088,
+            detail: 'Later check',
+            checkedAt: '2026-12-07T11:50:05.000Z',
+          },
+        ),
+        '2026-12-07T11:50:06.000Z',
+      ),
+      null,
+      '2026-12-07T11:50:07.000Z',
+    );
+    let injectedRichCompleted = false;
+    const twoCompletedInterleaveStorage: StorageLike = {
+      getItem: (k: string) => {
+        const val = k in r15InterleaveRaw ? r15InterleaveRaw[k]! : null;
+        if (!injectedRichCompleted && k === `takehome_completed_plan_v1:${auditBase.probeReference}`) {
+          injectedRichCompleted = true;
+          savePlanToStorage(
+            {
+              getItem: (ik) => (ik in r15InterleaveRaw ? r15InterleaveRaw[ik]! : null),
+              setItem: (ik, iv) => {
+                r15InterleaveRaw[ik] = iv;
+              },
+            },
+            auditWithRemSig,
+          );
+        }
+        return val;
+      },
+      setItem: (k: string, v: string) => {
+        r15InterleaveRaw[k] = v;
+      },
+    };
+    savePlanToStorage(twoCompletedInterleaveStorage, snapWithoutRemSig);
+    const rehydratedAfterDualCompleted = loadCompletedPlanByRef(
+      twoCompletedInterleaveStorage,
+      auditBase.probeReference,
+    )!;
+    expect(rehydratedAfterDualCompleted.remainderSentSignature).toBe(auditWithRemSig.remainderSentSignature);
+    expect(rehydratedAfterDualCompleted.probeCheckedAt).toBe('2026-12-07T11:50:01.000Z');
+    expect(rehydratedAfterDualCompleted.creditAttestedAt).toBe('2026-12-07T11:50:02.000Z');
+
+    const nullProbeAmtStorage = createMemoryStorage();
+    const prooflessNullProbeAmtReal: SafeCashoutPlan = {
+      ...auditBase,
+      mode: 'real',
+      probeAmountAtomic: null,
+      probeAmount: null,
+      remainderAmountAtomic: null,
+      remainderAmount: null,
+      probeStatus: 'CREDIT_USER_ATTESTED',
+      probeSignature: null,
+      creditAttestedAt: '2026-12-07T11:50:03.000Z',
+      remainderCompletedAt: '2026-12-07T11:50:03.000Z',
+    };
+    savePlanToStorage(nullProbeAmtStorage, prooflessNullProbeAmtReal);
+    expect(nullProbeAmtStorage.store[`takehome_completed_plan_v1:${auditBase.probeReference}`]).toBeUndefined();
+
+    // R15 #2: Uncompleted write interleaved AFTER last read when global completion keys fail quota
+    // MUST NEVER overwrite the sole completed record (disjoint `takehome_done_plan_v6:` vs `takehome_draft_v6:`)!
+    const r15DisjointRaw: Record<string, string> = {};
+    let injectedDoneAfterDraftRead = false;
+    const sameFlowQuotaRaceStorage: StorageLike = {
+      getItem: (k: string) => {
+        const val = k in r15DisjointRaw ? r15DisjointRaw[k]! : null;
+        if (
+          !injectedDoneAfterDraftRead &&
+          k === buildDonePlanSlotKey(swapRoute.routeKey, '3000000000', flowACompleted.probeReference)
+        ) {
+          injectedDoneAfterDraftRead = true;
+          // Tab 1 completes flow A after Tab 2 already checked doneKey, while global completion keys hit quota
+          r15DisjointRaw[buildDonePlanSlotKey(swapRoute.routeKey, '3000000000', flowACompleted.probeReference)] =
+            JSON.stringify(flowACompleted);
+        }
+        return val;
+      },
+      setItem: (k: string, v: string) => {
+        if (k.startsWith('takehome_completed_flow_v1:') || k.startsWith('takehome_completed_plan_v1:')) {
+          throw new Error('QuotaExceededError');
+        }
+        r15DisjointRaw[k] = v;
+      },
+    };
+    savePlanToStorage(sameFlowQuotaRaceStorage, flowAUnlockedLater);
+    const reloadedAfterSameFlowRace = loadPlanForSlot(sameFlowQuotaRaceStorage, swapRoute.routeKey, '3000000000')!;
+    expect(reloadedAfterSameFlowRace.remainderCompletedAt).toBe('2026-12-07T03:10:00.000Z');
+    expect(isRemainderUnlocked(reloadedAfterSameFlowRace)).toBe(false);
+
+    // R15 #3: Stale tab attesting credit with a newer updatedAt AFTER another tab saved AMBIGUOUS
+    // MUST stay locked fail-closed as AMBIGUOUS!
+    const crossTabAmbStorage = createMemoryStorage();
+    savePlanToStorage(crossTabAmbStorage, verifiedOnce);
+    savePlanToStorage(crossTabAmbStorage, ambiguousLater);
+    const staleTabAttested = attestExchangeCreditReceived(verifiedOnce, '2026-12-07T11:59:00.000Z');
+    const savedStaleAttested = savePlanToStorage(crossTabAmbStorage, staleTabAttested);
+    expect(savedStaleAttested.probeStatus).toBe('AMBIGUOUS');
+    expect(isRemainderUnlocked(savedStaleAttested)).toBe(false);
+    const reloadedCrossTabAmb = loadPlanForSlot(crossTabAmbStorage, swapRoute.routeKey, '3000000000')!;
+    expect(reloadedCrossTabAmb.probeStatus).toBe('AMBIGUOUS');
+    expect(isRemainderUnlocked(reloadedCrossTabAmb)).toBe(false);
+
+    // R15 #4: When flow B's plan record fails quota, `activeRefKey` MUST NOT switch to B (must keep returning A, not null!)
+    const ptrGuardRaw: Record<string, string> = {};
+    let blockFlowBDraft = false;
+    const ptrGuardStorage: StorageLike = {
+      getItem: (k: string) => (k in ptrGuardRaw ? ptrGuardRaw[k]! : null),
+      setItem: (k: string, v: string) => {
+        if (blockFlowBDraft && k.includes(flowBWalkthrough.probeReference) && !k.startsWith('takehome_active_ref_v1:')) {
+          throw new Error('QuotaExceededError');
+        }
+        ptrGuardRaw[k] = v;
+      },
+    };
+    savePlanToStorage(ptrGuardStorage, v3SwapUnlocked);
+    blockFlowBDraft = true;
+    savePlanToStorage(ptrGuardStorage, flowBWalkthrough);
+    const loadedAfterFailedB = loadPlanForSlot(ptrGuardStorage, swapRoute.routeKey, '3000000000');
+    expect(loadedAfterFailedB).not.toBeNull();
+    expect(loadedAfterFailedB?.probeReference).toBe(v3SwapUnlocked.probeReference);
+
+    // R15 #5: Legacy `RPC_UNAVAILABLE` snapshot carrying a leftover `probeSignature` MUST NOT be promoted into
+    // a verified receipt (`takehome_completed_plan_v1:<ref>`) when stamped by a bare tombstone!
+    const legacyDirtyRpcStorage = createMemoryStorage({
+      [`takehome_completed_flow_v1:${auditBase.probeReference}`]: '2026-12-07T11:56:00.000Z',
+    });
+    const legacyDirtyRpcPlan: SafeCashoutPlan = {
+      ...verifiedOnce,
+      probeStatus: 'RPC_UNAVAILABLE',
+      probeCheckedAt: '2026-12-07T11:55:00.000Z',
+      probeDetail: 'Legacy RPC failure carrying old signature',
+    };
+    const stampedDirty = applyCompletedTombstone(legacyDirtyRpcPlan, {}, legacyDirtyRpcStorage)!;
+    expect(stampedDirty.probeSignature).toBeNull();
+    savePlanToStorage(legacyDirtyRpcStorage, stampedDirty);
+    expect(legacyDirtyRpcStorage.store[`takehome_completed_plan_v1:${auditBase.probeReference}`]).toBeUndefined();
+
+    // R15 #6a: When global receipt has `03:03` and per-flow done slot has `03:02`, ALL FOUR read entry points
+    // (`getCompletedFlowTimestamp`, `loadCompletedPlanByRef`, `applyCompletedTombstone`, `loadPlanForSlot`)
+    // MUST return `03:02`!
+    const fourEntryStorage = createMemoryStorage({
+      [`takehome_completed_plan_v1:${auditBase.probeReference}`]: JSON.stringify({
+        ...auditWithRemSig,
+        remainderCompletedAt: '2026-12-07T03:03:00.000Z',
+      }),
+      [buildDonePlanSlotKey(swapRoute.routeKey, '3000000000', auditBase.probeReference)]: JSON.stringify({
+        ...auditWithRemSig,
+        remainderCompletedAt: '2026-12-07T03:02:00.000Z',
+      }),
+      [`takehome_active_ref_v1:${buildPlanStorageKey(swapRoute.routeKey, '3000000000')}`]: auditBase.probeReference,
+    });
+    expect(getCompletedFlowTimestamp(fourEntryStorage, auditBase.probeReference)).toBe('2026-12-07T03:02:00.000Z');
+    expect(loadCompletedPlanByRef(fourEntryStorage, auditBase.probeReference)?.remainderCompletedAt).toBe(
+      '2026-12-07T03:02:00.000Z',
+    );
+    expect(applyCompletedTombstone(auditBase, {}, fourEntryStorage)?.remainderCompletedAt).toBe(
+      '2026-12-07T03:02:00.000Z',
+    );
+    expect(loadPlanForSlot(fourEntryStorage, swapRoute.routeKey, '3000000000')?.remainderCompletedAt).toBe(
+      '2026-12-07T03:02:00.000Z',
+    );
   });
 });

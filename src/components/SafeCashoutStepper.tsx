@@ -177,13 +177,27 @@ export function SafeCashoutStepper({
         routeKey: target.routeKey,
         inputAmountAtomic: target.inputAmountAtomic,
       });
-      if (!completedAt) return false;
+      const diskSlot = loadPlanForSlot(storage, target.routeKey, target.inputAmountAtomic, completedFlowsRef.current);
+
+      if (!completedAt) {
+        // Also propagate cross-tab fail-closed AMBIGUOUS locks immediately
+        if (diskSlot && diskSlot.probeReference === target.probeReference && diskSlot.probeStatus === 'AMBIGUOUS') {
+          const key = buildPlanStorageKey(diskSlot.routeKey, diskSlot.inputAmountAtomic);
+          memoryPlansRef.current[key] = diskSlot;
+          setPlan((prev) =>
+            prev && prev.probeReference === diskSlot.probeReference && prev.remainderCompletedAt === null
+              ? diskSlot
+              : prev,
+          );
+          return true;
+        }
+        return false;
+      }
+
       const tombstones: CompletedFlowsMap = {
         ...completedFlowsRef.current,
         [target.probeReference]: completedAt,
       };
-      // Prefer the richer completed record from disk if it belongs to the same flow (preserves probeSignature/probeSlot/probeCheckedAt!)
-      const diskSlot = loadPlanForSlot(storage, target.routeKey, target.inputAmountAtomic, tombstones);
       const stampedLocal = applyCompletedTombstone(target, tombstones, storage);
       const richCompleted =
         diskSlot && diskSlot.probeReference === target.probeReference
@@ -318,7 +332,10 @@ export function SafeCashoutStepper({
       storage,
     );
     memoryPlansRef.current[key] = selectPreferredPlan(effective, existingMem) ?? effective;
-    if (effective.remainderCompletedAt !== plan.remainderCompletedAt) {
+    if (
+      effective.remainderCompletedAt !== plan.remainderCompletedAt ||
+      effective.probeStatus !== plan.probeStatus
+    ) {
       setPlan(effective);
     }
   }, [plan, planMatchesRoute, memoryPlansRef, completedFlowsRef]);
@@ -357,7 +374,8 @@ export function SafeCashoutStepper({
 
   const probeAlreadyFinalized =
     activePlan?.probeStatus === 'ONCHAIN_VERIFIED_AWAITING_CREDIT' ||
-    activePlan?.probeStatus === 'CREDIT_USER_ATTESTED';
+    activePlan?.probeStatus === 'CREDIT_USER_ATTESTED' ||
+    activePlan?.probeStatus === 'AMBIGUOUS';
 
   const probeUri = useMemo(() => {
     if (
@@ -659,12 +677,12 @@ export function SafeCashoutStepper({
         routeKey: prev.routeKey,
         inputAmountAtomic: prev.inputAmountAtomic,
       });
+      const diskSlot = loadPlanForSlot(storage, prev.routeKey, prev.inputAmountAtomic, completedFlowsRef.current);
       if (completedAt) {
         const tombstones: CompletedFlowsMap = {
           ...completedFlowsRef.current,
           [prev.probeReference]: completedAt,
         };
-        const diskSlot = loadPlanForSlot(storage, prev.routeKey, prev.inputAmountAtomic, tombstones);
         const stamped = applyCompletedTombstone(prev, tombstones, storage);
         const rich =
           diskSlot && diskSlot.probeReference === prev.probeReference
@@ -672,6 +690,14 @@ export function SafeCashoutStepper({
             : stamped;
         if (rich && rich.remainderCompletedAt !== null) {
           return rich;
+        }
+      }
+      // Verify latest cross-tab probe state before attesting: if another tab recorded fail-closed AMBIGUOUS
+      // (or MISMATCH), refuse attestation and adopt the newer disk state!
+      if (diskSlot && diskSlot.probeReference === prev.probeReference) {
+        const latestSameFlow = selectPreferredPlan(diskSlot, prev);
+        if (latestSameFlow && latestSameFlow.probeStatus !== 'ONCHAIN_VERIFIED_AWAITING_CREDIT') {
+          return latestSameFlow;
         }
       }
       try {

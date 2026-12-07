@@ -2,25 +2,38 @@ import { z } from 'zod';
 import type { RouteEvaluation, SafeCashoutPlan } from './types';
 
 /**
- * Disjoint per-slot / per-flow authoritative key prefix:
- * - New writes use `takehome_plan_v5:<routeKey>::<inputAmountAtomic>::<probeReference>` so different
- *   flows on the same route/amount NEVER overwrite each other's slot records even under quota failures.
- * - Legacy unscoped `takehome_plan_v5:<routeKey>::<inputAmountAtomic>` is migrated read-only.
+ * Disjoint v6 per-slot / per-flow storage keys separating mutable uncompleted drafts from
+ * immutable completed records so uncompleted writes NEVER share a key path with completed records:
+ * - Uncompleted draft: `takehome_draft_v6:<routeKey>::<inputAmountAtomic>::<probeReference>`
+ * - Completed record:  `takehome_done_plan_v6:<routeKey>::<inputAmountAtomic>::<probeReference>`
+ * - Legacy v5 (`takehome_plan_v5:...`) is migrated read-only.
  */
+export const DRAFT_PLAN_SLOT_KEY_PREFIX = 'takehome_draft_v6:';
+export const DONE_PLAN_SLOT_KEY_PREFIX = 'takehome_done_plan_v6:';
 export const PLAN_SLOT_KEY_PREFIX = 'takehome_plan_v5:';
 /** Lightweight active-flow pointer per slot (`takehome_active_ref_v1:<routeKey>::<inputAmountAtomic>` -> probeReference). */
 export const ACTIVE_FLOW_REF_KEY_PREFIX = 'takehome_active_ref_v1:';
-/** Best-effort slot index used ONLY for minimal 2-method StorageLike mocks lacking `length`/`key(i)`. */
+/** Best-effort item index used ONLY for minimal 2-method StorageLike mocks lacking `length`/`key(i)`. */
 export const PLAN_SLOT_INDEX_KEY = 'takehome_plan_v5_index';
 /** Read-only legacy v4 shared map key (migrated on read; never rewritten). */
 export const STORAGE_MAP_KEY = 'takehome_safe_cashout_plans_v4';
 export const LEGACY_V3_MAP_KEY = 'takehome_safe_cashout_plans_v3';
-/** Read-only legacy blob tombstone key (new writes use disjoint per-flow keys). */
+/** Read-only legacy blob tombstone key. */
 export const COMPLETED_FLOWS_STORAGE_KEY = 'takehome_completed_cashout_flows_v1';
-/** Disjoint per-flow atomic tombstone prefix (`takehome_completed_flow_v1:<probeReference>` -> ISO timestamp). */
+/** Disjoint per-flow atomic completion timestamp (`takehome_completed_flow_v1:<probeReference>` -> ISO timestamp). */
 export const COMPLETED_FLOW_KEY_PREFIX = 'takehome_completed_flow_v1:';
-/** Disjoint per-flow immutable completed plan receipt (`takehome_completed_plan_v1:<probeReference>` -> full completed SafeCashoutPlan JSON). */
+/** Disjoint per-flow completed plan receipt (`takehome_completed_plan_v1:<probeReference>` -> SafeCashoutPlan JSON). */
 export const COMPLETED_PLAN_KEY_PREFIX = 'takehome_completed_plan_v1:';
+
+/**
+ * Disjoint single-fact atomic audit keys per `probeReference` (write-once / non-null-only,
+ * eliminating multi-field JSON read-modify-write lost updates across concurrent tabs):
+ */
+export const FACT_PROOF_KEY_PREFIX = 'takehome_fact_proof_v1:';
+export const FACT_ATTESTED_KEY_PREFIX = 'takehome_fact_attested_v1:';
+export const FACT_REMSIG_KEY_PREFIX = 'takehome_fact_remsig_v1:';
+export const FACT_AMBIGUOUS_KEY_PREFIX = 'takehome_fact_ambiguous_v1:';
+
 /**
  * Legacy single-plan keys in STRICT oldest -> newest priority order so newer v3 records
  * ALWAYS win over older v2 records when both exist for the same route and amount.
@@ -38,6 +51,22 @@ export interface StorageLike {
   readonly length?: number;
   key?(index: number): string | null;
 }
+
+const verifiedProofFactSchema = z.object({
+  probeSignature: z.string().min(1),
+  probeSlot: z.number().int().nullable(),
+  probeCheckedAt: z.string().nullable(),
+  probeDetail: z.string(),
+});
+
+type VerifiedProofFact = z.infer<typeof verifiedProofFactSchema>;
+
+const ambiguousFactSchema = z.object({
+  checkedAt: z.string(),
+  detail: z.string(),
+});
+
+type AmbiguousFact = z.infer<typeof ambiguousFactSchema>;
 
 export const savedPlanV3Schema = z.object({
   schemaVersion: z.literal('1.0.0'),
@@ -91,45 +120,35 @@ export const savedPlanV2Schema = savedPlanV3Schema.omit({
 
 export type LegacySwapPlanRecord = z.infer<typeof savedPlanV2Schema>;
 
-/**
- * Composite slot identifier anchoring every plan strictly to BOTH its route AND its exact input amount.
- */
 export function buildPlanStorageKey(routeKey: string, inputAmountAtomic: string): string {
   return `${routeKey}::${inputAmountAtomic}`;
 }
 
-/**
- * Legacy unscoped v5 slot key (`takehome_plan_v5:<routeKey>::<inputAmountAtomic>`), read-only migrated.
- * When `probeReference` is supplied, builds the disjoint per-flow slot key
- * `takehome_plan_v5:<routeKey>::<inputAmountAtomic>::<probeReference>`.
- */
 export function buildPlanSlotItemKey(routeKey: string, inputAmountAtomic: string, probeReference?: string): string {
   const base = `${PLAN_SLOT_KEY_PREFIX}${buildPlanStorageKey(routeKey, inputAmountAtomic)}`;
   return probeReference ? `${base}::${probeReference}` : base;
+}
+
+export function buildDraftPlanSlotKey(routeKey: string, inputAmountAtomic: string, probeReference: string): string {
+  return `${DRAFT_PLAN_SLOT_KEY_PREFIX}${buildPlanStorageKey(routeKey, inputAmountAtomic)}::${probeReference}`;
+}
+
+export function buildDonePlanSlotKey(routeKey: string, inputAmountAtomic: string, probeReference: string): string {
+  return `${DONE_PLAN_SLOT_KEY_PREFIX}${buildPlanStorageKey(routeKey, inputAmountAtomic)}::${probeReference}`;
 }
 
 export function buildActiveFlowRefKey(routeKey: string, inputAmountAtomic: string): string {
   return `${ACTIVE_FLOW_REF_KEY_PREFIX}${buildPlanStorageKey(routeKey, inputAmountAtomic)}`;
 }
 
-/**
- * Per-flow immutable tombstone key keyed by cryptographic `probeReference` (256-bit Solana pubkey).
- */
 export function buildCompletedFlowKey(probeReference: string): string {
   return `${COMPLETED_FLOW_KEY_PREFIX}${probeReference}`;
 }
 
-/**
- * Per-flow immutable completed plan receipt key, independent of mutable active slot keys.
- * Written ONLY by genuinely completed snapshots (`remainderCompletedAt !== null`).
- */
 export function buildCompletedPlanKey(probeReference: string): string {
   return `${COMPLETED_PLAN_KEY_PREFIX}${probeReference}`;
 }
 
-/**
- * Checks whether a `SafeCashoutPlan` strictly matches the currently quoted route and input amount.
- */
 export function doesPlanMatchQuote(
   plan: SafeCashoutPlan | null,
   route: Pick<RouteEvaluation, 'routeKey' | 'offRampId' | 'inputAsset' | 'sellAsset' | 'requiresSwap'>,
@@ -153,18 +172,29 @@ export function doesPlanMatchQuote(
   return true;
 }
 
+function isValidIsoTimestamp(s: string | null | undefined): s is string {
+  return typeof s === 'string' && s.length > 0 && Number.isFinite(Date.parse(s));
+}
+
 /**
  * Picks the earlier valid ISO timestamp; valid timestamps ALWAYS beat invalid/unparseable strings.
  */
 function pickEarliestIso(a: string | null, b: string | null): string | null {
-  if (!a) return b;
-  if (!b) return a;
-  const aMs = Date.parse(a);
-  const bMs = Date.parse(b);
-  const aValid = Number.isFinite(aMs);
-  const bValid = Number.isFinite(bMs);
+  const aValid = isValidIsoTimestamp(a);
+  const bValid = isValidIsoTimestamp(b);
   if (aValid && bValid) {
-    return aMs <= bMs ? a : b;
+    return Date.parse(a) <= Date.parse(b) ? a : b;
+  }
+  if (aValid) return a;
+  if (bValid) return b;
+  return a ?? b;
+}
+
+function pickLatestIso(a: string, b: string): string {
+  const aValid = isValidIsoTimestamp(a);
+  const bValid = isValidIsoTimestamp(b);
+  if (aValid && bValid) {
+    return Date.parse(a) >= Date.parse(b) ? a : b;
   }
   if (aValid) return a;
   if (bValid) return b;
@@ -174,54 +204,192 @@ function pickEarliestIso(a: string | null, b: string | null): string | null {
 function hasVerifiedOnChainProof(plan: SafeCashoutPlan): boolean {
   return (
     plan.probeSignature !== null &&
+    plan.probeSignature.length > 0 &&
     (plan.probeStatus === 'ONCHAIN_VERIFIED_AWAITING_CREDIT' || plan.probeStatus === 'CREDIT_USER_ATTESTED')
   );
 }
 
-/**
- * Enriches a COMPLETED flow (`winner.remainderCompletedAt !== null || other.remainderCompletedAt !== null`)
- * across two snapshots of the SAME `probeReference`:
- * - Selects the entire `(probeSignature, probeSlot, probeCheckedAt, probeDetail)` tuple atomically from
- *   a verified-proof snapshot (preferring the one with the earlier valid `probeCheckedAt` if both have proofs),
- *   so failed RPC check timestamps/details can NEVER mix into a verified proof tuple.
- * - Retains the earliest valid `creditAttestedAt` and `remainderCompletedAt`.
- */
-function enrichCompletedSameFlowPlan(winner: SafeCashoutPlan, other: SafeCashoutPlan): SafeCashoutPlan {
-  const winProof = hasVerifiedOnChainProof(winner);
-  const othProof = hasVerifiedOnChainProof(other);
+function extractProofFact(plan: SafeCashoutPlan): VerifiedProofFact | null {
+  if (!hasVerifiedOnChainProof(plan) || !plan.probeSignature) return null;
+  return {
+    probeSignature: plan.probeSignature,
+    probeSlot: plan.probeSlot,
+    probeCheckedAt: plan.probeCheckedAt,
+    probeDetail: plan.probeDetail,
+  };
+}
 
-  let proofSource: SafeCashoutPlan = winner;
-  if (winProof && othProof) {
-    const earliestCheck = pickEarliestIso(winner.probeCheckedAt, other.probeCheckedAt);
-    proofSource = earliestCheck === other.probeCheckedAt && winner.probeCheckedAt !== other.probeCheckedAt ? other : winner;
-  } else if (!winProof && othProof) {
-    proofSource = other;
+function choosePreferredProofFact(a: VerifiedProofFact | null, b: VerifiedProofFact | null): VerifiedProofFact | null {
+  if (!a) return b;
+  if (!b) return a;
+  const earliest = pickEarliestIso(a.probeCheckedAt, b.probeCheckedAt);
+  if (earliest && earliest === b.probeCheckedAt && a.probeCheckedAt !== b.probeCheckedAt) {
+    return b;
   }
+  return a;
+}
+
+function readProofFact(storage: StorageLike | null, probeReference: string): VerifiedProofFact | null {
+  if (!storage || !probeReference) return null;
+  try {
+    const raw = storage.getItem(`${FACT_PROOF_KEY_PREFIX}${probeReference}`);
+    if (!raw) return null;
+    const parsed = verifiedProofFactSchema.safeParse(JSON.parse(raw));
+    return parsed.success ? parsed.data : null;
+  } catch {
+    return null;
+  }
+}
+
+function writeProofFact(storage: StorageLike | null, probeReference: string, fact: VerifiedProofFact | null): void {
+  if (!storage || !probeReference || !fact) return;
+  const key = `${FACT_PROOF_KEY_PREFIX}${probeReference}`;
+  try {
+    const existing = readProofFact(storage, probeReference);
+    const chosen = choosePreferredProofFact(existing, fact);
+    if (existing && chosen === existing) return;
+    storage.setItem(key, JSON.stringify(chosen));
+  } catch {
+    // Ignore storage quota / security errors
+  }
+}
+
+function readAttestedFact(storage: StorageLike | null, probeReference: string): string | null {
+  if (!storage || !probeReference) return null;
+  try {
+    const val = storage.getItem(`${FACT_ATTESTED_KEY_PREFIX}${probeReference}`);
+    return val && val.length > 0 ? val : null;
+  } catch {
+    return null;
+  }
+}
+
+function writeAttestedFact(storage: StorageLike | null, probeReference: string, creditAttestedAt: string | null): void {
+  if (!storage || !probeReference || !creditAttestedAt) return;
+  const key = `${FACT_ATTESTED_KEY_PREFIX}${probeReference}`;
+  try {
+    const existing = readAttestedFact(storage, probeReference);
+    const chosen = pickEarliestIso(existing, creditAttestedAt) ?? creditAttestedAt;
+    if (existing && existing === chosen) return;
+    storage.setItem(key, chosen);
+  } catch {
+    // Ignore storage quota / security errors
+  }
+}
+
+function readRemSigFact(storage: StorageLike | null, probeReference: string): string | null {
+  if (!storage || !probeReference) return null;
+  try {
+    const val = storage.getItem(`${FACT_REMSIG_KEY_PREFIX}${probeReference}`);
+    return val && val.length > 0 ? val : null;
+  } catch {
+    return null;
+  }
+}
+
+function writeRemSigFact(storage: StorageLike | null, probeReference: string, remSig: string | null): void {
+  if (!storage || !probeReference || !remSig) return;
+  const key = `${FACT_REMSIG_KEY_PREFIX}${probeReference}`;
+  try {
+    const existing = readRemSigFact(storage, probeReference);
+    if (existing && existing.length > 0) return;
+    storage.setItem(key, remSig);
+  } catch {
+    // Ignore storage quota / security errors
+  }
+}
+
+function readAmbiguousFact(storage: StorageLike | null, probeReference: string): AmbiguousFact | null {
+  if (!storage || !probeReference) return null;
+  try {
+    const raw = storage.getItem(`${FACT_AMBIGUOUS_KEY_PREFIX}${probeReference}`);
+    if (!raw) return null;
+    const parsed = ambiguousFactSchema.safeParse(JSON.parse(raw));
+    return parsed.success ? parsed.data : null;
+  } catch {
+    return null;
+  }
+}
+
+function writeAmbiguousFact(storage: StorageLike | null, probeReference: string, fact: AmbiguousFact): void {
+  if (!storage || !probeReference) return;
+  const key = `${FACT_AMBIGUOUS_KEY_PREFIX}${probeReference}`;
+  try {
+    storage.setItem(key, JSON.stringify(fact));
+  } catch {
+    // Ignore storage quota / security errors
+  }
+}
+
+function applyAmbiguousLock(plan: SafeCashoutPlan, amb: AmbiguousFact): SafeCashoutPlan {
+  const checkedMs = Date.parse(amb.checkedAt);
+  const updatedMs = Date.parse(plan.updatedAt);
+  const nextUpdatedAt =
+    Number.isFinite(checkedMs) && (!Number.isFinite(updatedMs) || checkedMs > updatedMs)
+      ? amb.checkedAt
+      : plan.updatedAt;
+  return {
+    ...plan,
+    probeStatus: 'AMBIGUOUS',
+    probeSignature: null,
+    probeSlot: null,
+    probeCheckedAt: amb.checkedAt,
+    probeDetail: amb.detail,
+    creditAttestedAt: null,
+    remainderSentSignature: null,
+    remainderCompletedAt: null,
+    updatedAt: nextUpdatedAt,
+  };
+}
+
+/**
+ * Enriches a COMPLETED flow across two snapshots of the SAME `probeReference`,
+ * preserving atomic verified proof tuples, real `creditAttestedAt` (never clobbered by an
+ * earlier bare tombstone timestamp unless null), non-null `remainderSentSignature`, and
+ * earliest valid `remainderCompletedAt`.
+ */
+function enrichCompletedSameFlowPlan(
+  winner: SafeCashoutPlan,
+  other: SafeCashoutPlan,
+  storage?: StorageLike | null,
+): SafeCashoutPlan {
+  const ref = winner.probeReference;
+  const diskProof = readProofFact(storage ?? null, ref);
+  const proof = choosePreferredProofFact(
+    diskProof,
+    choosePreferredProofFact(extractProofFact(winner), extractProofFact(other)),
+  );
 
   const remainderCompletedAt = pickEarliestIso(winner.remainderCompletedAt, other.remainderCompletedAt);
-  // Prefer a real recorded creditAttestedAt that precedes completion over a synthesized completion-time fallback
-  const creditAttestedAt = pickEarliestIso(winner.creditAttestedAt, other.creditAttestedAt) ?? remainderCompletedAt;
-  const remainderSentSignature = winner.remainderSentSignature ?? other.remainderSentSignature;
+  const realAttested = pickEarliestIso(
+    readAttestedFact(storage ?? null, ref),
+    pickEarliestIso(winner.creditAttestedAt, other.creditAttestedAt),
+  );
+  const creditAttestedAt = realAttested ?? remainderCompletedAt;
+  const remainderSentSignature =
+    readRemSigFact(storage ?? null, ref) ?? winner.remainderSentSignature ?? other.remainderSentSignature;
 
   return {
     ...winner,
     probeStatus: 'CREDIT_USER_ATTESTED',
-    probeSignature: proofSource.probeSignature,
-    probeSlot: proofSource.probeSlot,
-    probeCheckedAt: proofSource.probeCheckedAt,
-    probeDetail: proofSource.probeDetail,
+    probeSignature: proof ? proof.probeSignature : null,
+    probeSlot: proof ? proof.probeSlot : null,
+    probeCheckedAt: proof ? proof.probeCheckedAt : null,
+    probeDetail: proof ? proof.probeDetail : winner.probeDetail,
     creditAttestedAt,
     remainderSentSignature,
     remainderCompletedAt,
+    updatedAt: pickLatestIso(winner.updatedAt, other.updatedAt),
   };
 }
 
 /**
  * Chooses the safer, fresher candidate between two versions of a `(routeKey, inputAmountAtomic)` plan:
  * - Same flow (`probeReference` match) where AT LEAST ONE is completed: completed ALWAYS wins and
- *   verified audit fields are preserved atomically via `enrichCompletedSameFlowPlan`.
- * - Same flow where NEITHER is completed: newer `updatedAt` wins verbatim (so a newer fail-closed
- *   `AMBIGUOUS` / `MISMATCH` result strictly replaces an older `ONCHAIN_VERIFIED_AWAITING_CREDIT`!).
+ *   verified audit fields are preserved atomically.
+ * - Same flow where NEITHER is completed: if either snapshot is fail-closed `AMBIGUOUS` (finalized
+ *   duplicate transfers on-chain are immutable), `AMBIGUOUS` wins fail-closed over stale attestations!
+ *   Otherwise newer `updatedAt` wins.
  * - Different flows: newer `updatedAt` wins (with `preferred` breaking ties).
  */
 export function selectPreferredPlan(
@@ -246,6 +414,21 @@ export function selectPreferredPlan(
     return enrichCompletedSameFlowPlan(preferred, fallback);
   }
 
+  if (isSameFlow) {
+    if (preferred.probeStatus === 'AMBIGUOUS' && fallback.probeStatus !== 'AMBIGUOUS') {
+      return applyAmbiguousLock(preferred, {
+        checkedAt: preferred.probeCheckedAt ?? preferred.updatedAt,
+        detail: preferred.probeDetail,
+      });
+    }
+    if (fallback.probeStatus === 'AMBIGUOUS' && preferred.probeStatus !== 'AMBIGUOUS') {
+      return applyAmbiguousLock(fallback, {
+        checkedAt: fallback.probeCheckedAt ?? fallback.updatedAt,
+        detail: fallback.probeDetail,
+      });
+    }
+  }
+
   const prefMs = Date.parse(preferred.updatedAt);
   const fallMs = Date.parse(fallback.updatedAt);
   if (Number.isFinite(prefMs) && Number.isFinite(fallMs)) {
@@ -254,9 +437,6 @@ export function selectPreferredPlan(
   return preferred;
 }
 
-/**
- * Records a completed flow strictly by its cryptographic `probeReference` (256-bit Ed25519 pubkey).
- */
 export function recordCompletedFlow(
   tombstones: CompletedFlowsMap,
   plan: Pick<SafeCashoutPlan, 'probeReference' | 'remainderCompletedAt'>,
@@ -312,8 +492,23 @@ function isSuspiciousLegacyV3Swap(entry: SafeCashoutPlan): boolean {
 }
 
 /**
- * Reads ONLY legacy records (v2, v3 single, v3 map, v4 map, and legacy unscoped v5 slot) belonging
- * to ONE specific `(routeKey, inputAmountAtomic)` slot — zero enumeration or cross-route reads!
+ * Sanitizes legacy snapshots that carried a stale `probeSignature` onto a non-verified status
+ * (e.g. an older build's `RPC_UNAVAILABLE` keeping a previous `probeSignature` with a failed timestamp)
+ * so failed RPC metadata can NEVER be promoted into a verified receipt!
+ */
+function sanitizeUnverifiedProbeFields(plan: SafeCashoutPlan): SafeCashoutPlan {
+  if (hasVerifiedOnChainProof(plan)) return plan;
+  if (plan.probeSignature === null && plan.probeSlot === null) return plan;
+  return {
+    ...plan,
+    probeSignature: null,
+    probeSlot: null,
+  };
+}
+
+/**
+ * Reads ONLY legacy records (v2, v3 single, v3 map, v4 map, legacy unscoped v5, and legacy per-flow v5)
+ * belonging to ONE specific `(routeKey, inputAmountAtomic)` slot — zero enumeration or cross-route reads!
  */
 function readLegacySlotCandidates(
   storage: StorageLike,
@@ -332,9 +527,10 @@ function readLegacySlotCandidates(
       const v3 = savedPlanV3Schema.safeParse(legacyJson);
       if (v3.success) {
         if (v3.data.routeKey === routeKey && v3.data.inputAmountAtomic === inputAmountAtomic) {
-          recordCompletedFlow(tombstones, v3.data);
-          if (!isSuspiciousLegacyV3Swap(v3.data)) {
-            payable.push(v3.data);
+          const clean = sanitizeUnverifiedProbeFields(v3.data);
+          recordCompletedFlow(tombstones, clean);
+          if (!isSuspiciousLegacyV3Swap(clean)) {
+            payable.push(clean);
           }
         }
         continue;
@@ -342,12 +538,13 @@ function readLegacySlotCandidates(
       const v2 = savedPlanV2Schema.safeParse(legacyJson);
       if (v2.success && v2.data.routeKey === routeKey) {
         if (!v2.data.requiresSwap && v2.data.totalSellAmountAtomic === inputAmountAtomic) {
-          recordCompletedFlow(tombstones, v2.data);
-          payable.push({
+          const migrated = sanitizeUnverifiedProbeFields({
             ...v2.data,
             inputAmountAtomic: v2.data.totalSellAmountAtomic,
             swapAmountConfirmedByUser: true,
           });
+          recordCompletedFlow(tombstones, migrated);
+          payable.push(migrated);
         } else if (v2.data.remainderCompletedAt !== null) {
           recordCompletedFlow(tombstones, v2.data);
         }
@@ -370,9 +567,10 @@ function readLegacySlotCandidates(
         if (entry !== undefined) {
           const parsed = savedPlanV3Schema.safeParse(entry);
           if (parsed.success) {
-            recordCompletedFlow(tombstones, parsed.data);
-            if (!rejectSuspicious || !isSuspiciousLegacyV3Swap(parsed.data)) {
-              payable.push(parsed.data);
+            const clean = sanitizeUnverifiedProbeFields(parsed.data);
+            recordCompletedFlow(tombstones, clean);
+            if (!rejectSuspicious || !isSuspiciousLegacyV3Swap(clean)) {
+              payable.push(clean);
             }
           }
         }
@@ -382,100 +580,133 @@ function readLegacySlotCandidates(
     }
   }
 
-  // Also check legacy unscoped v5 slot key (`takehome_plan_v5:<routeKey>::<inputAmountAtomic>`)
   const legacyUnscopedV5 = readSinglePlanItem(storage, buildPlanSlotItemKey(routeKey, inputAmountAtomic));
   if (legacyUnscopedV5) {
-    recordCompletedFlow(tombstones, legacyUnscopedV5);
-    payable.push(legacyUnscopedV5);
+    const clean = sanitizeUnverifiedProbeFields(legacyUnscopedV5);
+    recordCompletedFlow(tombstones, clean);
+    payable.push(clean);
   }
 
   return { payable, tombstones };
 }
 
 /**
- * Loads the immutable completed plan receipt (`takehome_completed_plan_v1:<probeReference>`),
- * reconciling its `remainderCompletedAt` with any earlier recorded per-flow tombstone so all
- * read entry points return the exact same completion timestamp.
+ * Single shared resolver for a flow's canonical earliest completion timestamp AND best completed
+ * snapshot across ALL completion stores (`extraCompletedFlows`, `completed_plan_v1`, `completed_flow_v1`,
+ * legacy blob, `done_plan_v6`, `plan_v5`, and legacy slot tiers).
+ * Automatically derives `slot` from `completed_plan_v1` when `hintSlot` is omitted so ALL read
+ * entry points (`getCompletedFlowTimestamp`, `loadCompletedPlanByRef`, `applyCompletedTombstone`,
+ * `loadPlanForSlot`) always return the exact same `remainderCompletedAt`!
  */
+function resolveCanonicalCompletionForRef(
+  storage: StorageLike | null,
+  probeReference: string,
+  extraCompletedFlows?: CompletedFlowsMap,
+  hintSlot?: { routeKey: string; inputAmountAtomic: string },
+): { earliestCompletedAt: string | null; bestCompletedPlan: SafeCashoutPlan | null } {
+  if (!probeReference) return { earliestCompletedAt: null, bestCompletedPlan: null };
+
+  let earliest: string | null = extraCompletedFlows?.[probeReference] ?? null;
+  let bestPlan: SafeCashoutPlan | null = null;
+
+  const mergeCandidatePlan = (cand: SafeCashoutPlan | null) => {
+    if (!cand || cand.probeReference !== probeReference || cand.remainderCompletedAt === null) return;
+    const clean = sanitizeUnverifiedProbeFields(cand);
+    earliest = pickEarliestIso(earliest, clean.remainderCompletedAt);
+    bestPlan = bestPlan ? enrichCompletedSameFlowPlan(bestPlan, clean, storage) : clean;
+  };
+
+  if (!storage) {
+    return { earliestCompletedAt: earliest, bestCompletedPlan: null };
+  }
+
+  // 1. Check global per-flow completed receipt
+  const globalReceipt = readSinglePlanItem(storage, buildCompletedPlanKey(probeReference));
+  mergeCandidatePlan(globalReceipt);
+
+  // 2. Check global 24-byte tombstone & legacy blob
+  earliest = pickEarliestIso(earliest, readDirectFlowTombstone(storage, probeReference));
+  earliest = pickEarliestIso(earliest, readLegacyBlobTombstoneForRef(storage, probeReference));
+
+  // 3. Determine slot (either explicitly hinted or derived directly from globalReceipt — zero cross-route scan!)
+  const resolvedSlot =
+    hintSlot ??
+    (globalReceipt && globalReceipt.probeReference === probeReference
+      ? { routeKey: globalReceipt.routeKey, inputAmountAtomic: globalReceipt.inputAmountAtomic }
+      : undefined);
+
+  if (resolvedSlot) {
+    mergeCandidatePlan(
+      readSinglePlanItem(
+        storage,
+        buildDonePlanSlotKey(resolvedSlot.routeKey, resolvedSlot.inputAmountAtomic, probeReference),
+      ),
+    );
+    mergeCandidatePlan(
+      readSinglePlanItem(
+        storage,
+        buildPlanSlotItemKey(resolvedSlot.routeKey, resolvedSlot.inputAmountAtomic, probeReference),
+      ),
+    );
+    const { payable, tombstones } = readLegacySlotCandidates(
+      storage,
+      resolvedSlot.routeKey,
+      resolvedSlot.inputAmountAtomic,
+    );
+    if (tombstones[probeReference]) {
+      earliest = pickEarliestIso(earliest, tombstones[probeReference]);
+    }
+    for (const p of payable) {
+      mergeCandidatePlan(p);
+    }
+  }
+
+  if (bestPlan && earliest) {
+    const enriched = enrichCompletedSameFlowPlan(bestPlan, bestPlan, storage);
+    bestPlan = {
+      ...enriched,
+      remainderCompletedAt: earliest,
+    };
+  }
+
+  return { earliestCompletedAt: earliest, bestCompletedPlan: bestPlan };
+}
+
 export function loadCompletedPlanByRef(
   storage: StorageLike | null,
   probeReference: string,
   extraCompletedFlows?: CompletedFlowsMap,
+  hintSlot?: { routeKey: string; inputAmountAtomic: string },
 ): SafeCashoutPlan | null {
-  if (!storage || !probeReference) return null;
-  const plan = readSinglePlanItem(storage, buildCompletedPlanKey(probeReference));
-  if (!plan || plan.probeReference !== probeReference || plan.remainderCompletedAt === null) {
-    return null;
-  }
-  let earliest: string | null = plan.remainderCompletedAt;
-  earliest = pickEarliestIso(earliest, extraCompletedFlows?.[probeReference] ?? null);
-  earliest = pickEarliestIso(earliest, readDirectFlowTombstone(storage, probeReference));
-  earliest = pickEarliestIso(earliest, readLegacyBlobTombstoneForRef(storage, probeReference));
-  if (earliest && earliest !== plan.remainderCompletedAt) {
-    return {
-      ...plan,
-      creditAttestedAt: pickEarliestIso(plan.creditAttestedAt, earliest) ?? earliest,
-      remainderCompletedAt: earliest,
-    };
-  }
-  return plan;
+  const { earliestCompletedAt, bestCompletedPlan } = resolveCanonicalCompletionForRef(
+    storage,
+    probeReference,
+    extraCompletedFlows,
+    hintSlot,
+  );
+  if (!bestCompletedPlan || !earliestCompletedAt) return null;
+  return {
+    ...bestCompletedPlan,
+    remainderCompletedAt: earliestCompletedAt,
+  };
 }
 
-/**
- * Reads the canonical earliest completion timestamp for ONE cryptographic `probeReference` in O(1)
- * without scanning other routes.
- */
 export function getCompletedFlowTimestamp(
   storage: StorageLike | null,
   probeReference: string,
   extraCompletedFlows?: CompletedFlowsMap,
   hintSlot?: { routeKey: string; inputAmountAtomic: string },
 ): string | null {
-  if (!probeReference) return null;
-
-  let earliest: string | null = extraCompletedFlows?.[probeReference] ?? null;
-
-  if (!storage) return earliest;
-
-  // 1. O(1) lookup on immutable completed plan receipt
-  const immutableCompleted = readSinglePlanItem(storage, buildCompletedPlanKey(probeReference));
-  if (immutableCompleted && immutableCompleted.probeReference === probeReference && immutableCompleted.remainderCompletedAt) {
-    earliest = pickEarliestIso(earliest, immutableCompleted.remainderCompletedAt);
-  }
-
-  // 2. O(1) lookup on disjoint 24-byte tombstone key
-  const direct = readDirectFlowTombstone(storage, probeReference);
-  if (direct) {
-    earliest = pickEarliestIso(earliest, direct);
-  }
-
-  // 3. Read-only legacy blob lookup for this exact probeReference
-  const fromBlob = readLegacyBlobTombstoneForRef(storage, probeReference);
-  if (fromBlob) {
-    earliest = pickEarliestIso(earliest, fromBlob);
-  }
-
-  // 4. Optional single-slot check (ONLY touches hintSlot — checks both per-flow v5 and legacy slot entries)
-  if (hintSlot) {
-    const perFlowSlotPlan = readSinglePlanItem(
-      storage,
-      buildPlanSlotItemKey(hintSlot.routeKey, hintSlot.inputAmountAtomic, probeReference),
-    );
-    if (perFlowSlotPlan && perFlowSlotPlan.probeReference === probeReference && perFlowSlotPlan.remainderCompletedAt) {
-      earliest = pickEarliestIso(earliest, perFlowSlotPlan.remainderCompletedAt);
-    }
-    const { tombstones } = readLegacySlotCandidates(storage, hintSlot.routeKey, hintSlot.inputAmountAtomic);
-    if (tombstones[probeReference]) {
-      earliest = pickEarliestIso(earliest, tombstones[probeReference]);
-    }
-  }
-
-  return earliest;
+  return resolveCanonicalCompletionForRef(storage, probeReference, extraCompletedFlows, hintSlot)
+    .earliestCompletedAt;
 }
 
 /**
- * Enforces flow-level completion monotonicity using immutable completed plan receipts and
- * cryptographic `probeReference` tombstones, always converging to the canonical earliest completion timestamp.
+ * Enforces flow-level completion (and fail-closed `AMBIGUOUS` lock on uncompleted flows):
+ * - Sanitizes any legacy non-verified `probeSignature` BEFORE promoting status so failed RPC
+ *   snapshots can NEVER become verified receipts.
+ * - Uses real recorded `creditAttestedAt` when available, falling back to `earliestCompletedAt`
+ *   ONLY when `creditAttestedAt` is missing.
  */
 export function applyCompletedTombstone(
   plan: SafeCashoutPlan | null,
@@ -484,62 +715,64 @@ export function applyCompletedTombstone(
 ): SafeCashoutPlan | null {
   if (!plan) return null;
 
-  const ref = plan.probeReference;
-  let earliestCompletedAt: string | null = plan.remainderCompletedAt;
-  earliestCompletedAt = pickEarliestIso(earliestCompletedAt, tombstones[ref] ?? null);
+  const cleanInput = sanitizeUnverifiedProbeFields(plan);
+  const { earliestCompletedAt, bestCompletedPlan } = resolveCanonicalCompletionForRef(
+    storage ?? null,
+    cleanInput.probeReference,
+    tombstones,
+    { routeKey: cleanInput.routeKey, inputAmountAtomic: cleanInput.inputAmountAtomic },
+  );
 
-  let immutableCompleted: SafeCashoutPlan | null = null;
-  if (storage) {
-    immutableCompleted = loadCompletedPlanByRef(storage, ref, tombstones);
-    if (immutableCompleted?.remainderCompletedAt) {
-      earliestCompletedAt = pickEarliestIso(earliestCompletedAt, immutableCompleted.remainderCompletedAt);
+  if (!earliestCompletedAt) {
+    // If uncompleted, enforce any recorded fail-closed AMBIGUOUS lock for this probeReference
+    const amb = readAmbiguousFact(storage ?? null, cleanInput.probeReference);
+    if (amb) {
+      return applyAmbiguousLock(cleanInput, amb);
     }
-    earliestCompletedAt = pickEarliestIso(earliestCompletedAt, readDirectFlowTombstone(storage, ref));
-    earliestCompletedAt = pickEarliestIso(earliestCompletedAt, readLegacyBlobTombstoneForRef(storage, ref));
-    const perFlowSlot = readSinglePlanItem(
-      storage,
-      buildPlanSlotItemKey(plan.routeKey, plan.inputAmountAtomic, ref),
-    );
-    if (perFlowSlot && perFlowSlot.probeReference === ref && perFlowSlot.remainderCompletedAt) {
-      earliestCompletedAt = pickEarliestIso(earliestCompletedAt, perFlowSlot.remainderCompletedAt);
-      immutableCompleted = immutableCompleted
-        ? enrichCompletedSameFlowPlan(immutableCompleted, perFlowSlot)
-        : perFlowSlot;
-    }
+    return cleanInput;
   }
 
-  if (!earliestCompletedAt) return plan;
-
-  if (immutableCompleted) {
-    const enriched = enrichCompletedSameFlowPlan(immutableCompleted, plan);
+  if (bestCompletedPlan) {
+    const merged = enrichCompletedSameFlowPlan(bestCompletedPlan, cleanInput, storage);
     return {
-      ...enriched,
-      creditAttestedAt: pickEarliestIso(enriched.creditAttestedAt, earliestCompletedAt) ?? earliestCompletedAt,
+      ...merged,
       remainderCompletedAt: earliestCompletedAt,
     };
   }
 
-  if (plan.remainderCompletedAt !== null && plan.remainderCompletedAt === earliestCompletedAt) {
-    return plan;
-  }
+  // Bare tombstone stamp (no completed plan JSON on disk): clear any unverified probe fields!
+  const proof = choosePreferredProofFact(
+    readProofFact(storage ?? null, cleanInput.probeReference),
+    extractProofFact(cleanInput),
+  );
+  const realAttested = pickEarliestIso(
+    readAttestedFact(storage ?? null, cleanInput.probeReference),
+    cleanInput.creditAttestedAt,
+  );
+  const remSig = readRemSigFact(storage ?? null, cleanInput.probeReference) ?? cleanInput.remainderSentSignature;
 
   const completedMs = Date.parse(earliestCompletedAt);
-  const updatedMs = Date.parse(plan.updatedAt);
+  const updatedMs = Date.parse(cleanInput.updatedAt);
   const nextUpdatedAt =
     Number.isFinite(completedMs) && (!Number.isFinite(updatedMs) || completedMs > updatedMs)
       ? earliestCompletedAt
-      : plan.updatedAt;
+      : cleanInput.updatedAt;
 
   return {
-    ...plan,
+    ...cleanInput,
     probeStatus: 'CREDIT_USER_ATTESTED',
-    creditAttestedAt: pickEarliestIso(plan.creditAttestedAt, earliestCompletedAt) ?? earliestCompletedAt,
+    probeSignature: proof ? proof.probeSignature : null,
+    probeSlot: proof ? proof.probeSlot : null,
+    probeCheckedAt: proof ? proof.probeCheckedAt : null,
+    probeDetail: proof ? proof.probeDetail : cleanInput.probeDetail,
+    creditAttestedAt: realAttested ?? earliestCompletedAt,
+    remainderSentSignature: remSig,
     remainderCompletedAt: earliestCompletedAt,
     updatedAt: nextUpdatedAt,
   };
 }
 
-function collectV5ItemKeysForFullScan(storage: StorageLike): Set<string> {
+function collectSlotItemKeysForFullScan(storage: StorageLike): Set<string> {
   const keys = new Set<string>();
 
   try {
@@ -547,12 +780,18 @@ function collectV5ItemKeysForFullScan(storage: StorageLike): Set<string> {
       for (let i = 0; i < storage.length; i += 1) {
         const k = storage.key(i);
         if (!k) continue;
-        if (k.startsWith(PLAN_SLOT_KEY_PREFIX)) {
+        if (
+          k.startsWith(DRAFT_PLAN_SLOT_KEY_PREFIX) ||
+          k.startsWith(DONE_PLAN_SLOT_KEY_PREFIX) ||
+          k.startsWith(PLAN_SLOT_KEY_PREFIX)
+        ) {
           keys.add(k);
         } else if (k.startsWith(ACTIVE_FLOW_REF_KEY_PREFIX)) {
           const slotKey = k.slice(ACTIVE_FLOW_REF_KEY_PREFIX.length);
           const ref = storage.getItem(k);
           if (slotKey && ref) {
+            keys.add(`${DONE_PLAN_SLOT_KEY_PREFIX}${slotKey}::${ref}`);
+            keys.add(`${DRAFT_PLAN_SLOT_KEY_PREFIX}${slotKey}::${ref}`);
             keys.add(`${PLAN_SLOT_KEY_PREFIX}${slotKey}::${ref}`);
           }
         }
@@ -570,7 +809,7 @@ function collectV5ItemKeysForFullScan(storage: StorageLike): Set<string> {
         if (Array.isArray(parsed)) {
           for (const entry of parsed) {
             if (typeof entry === 'string' && entry.length > 0) {
-              keys.add(entry.startsWith(PLAN_SLOT_KEY_PREFIX) ? entry : `${PLAN_SLOT_KEY_PREFIX}${entry}`);
+              keys.add(entry);
             }
           }
         }
@@ -583,10 +822,6 @@ function collectV5ItemKeysForFullScan(storage: StorageLike): Set<string> {
   return keys;
 }
 
-/**
- * Full-storage scan helper used ONLY by `loadPlansMapFromStorage` (never called by single-slot
- * `loadPlanForSlot` or `savePlanToStorage`).
- */
 export function loadCompletedFlowsFromStorage(storage: StorageLike | null): CompletedFlowsMap {
   const tombstones: CompletedFlowsMap = {};
   if (!storage) return tombstones;
@@ -603,7 +838,7 @@ export function loadCompletedFlowsFromStorage(storage: StorageLike | null): Comp
             const earliest = pickEarliestIso(tombstones[probeRef] ?? null, ts);
             if (earliest) tombstones[probeRef] = earliest;
           }
-        } else if (k.startsWith(COMPLETED_PLAN_KEY_PREFIX)) {
+        } else if (k.startsWith(COMPLETED_PLAN_KEY_PREFIX) || k.startsWith(DONE_PLAN_SLOT_KEY_PREFIX)) {
           const plan = readSinglePlanItem(storage, k);
           if (plan) recordCompletedFlow(tombstones, plan);
         }
@@ -667,7 +902,7 @@ export function loadCompletedFlowsFromStorage(storage: StorageLike | null): Comp
     }
   }
 
-  for (const itemKey of collectV5ItemKeysForFullScan(storage)) {
+  for (const itemKey of collectSlotItemKeysForFullScan(storage)) {
     const slotPlan = readSinglePlanItem(storage, itemKey);
     if (slotPlan) {
       recordCompletedFlow(tombstones, slotPlan);
@@ -678,16 +913,25 @@ export function loadCompletedFlowsFromStorage(storage: StorageLike | null): Comp
 }
 
 /**
- * Persists independent immutable completion keys (`takehome_completed_flow_v1:<ref>` and
- * `takehome_completed_plan_v1:<ref>`).
- * Strictly write-once / monotonic-enrichment: if an existing receipt on disk already contains
- * verified proof fields and incoming adds nothing new, skips `setItem` completely so interleaved
- * stale writes can NEVER degrade audit fields!
+ * Persists independent immutable completion keys (`takehome_completed_flow_v1:<ref>`,
+ * `takehome_completed_plan_v1:<ref>`, plus single-fact atomic audit keys).
+ * For `mode === 'real'`, requires `hasVerifiedOnChainProof(plan)` UNCONDITIONALLY before writing
+ * `takehome_completed_plan_v1:<ref>` so bare-tombstone syntheses can NEVER write full receipts!
  */
-function persistIndependentCompletion(storage: StorageLike | null, plan: SafeCashoutPlan): boolean {
+function persistIndependentCompletion(
+  storage: StorageLike | null,
+  plan: SafeCashoutPlan,
+  realAttestedAt: string | null,
+): boolean {
   if (!storage || !plan.probeReference || plan.remainderCompletedAt === null) return false;
-  const flowKey = buildCompletedFlowKey(plan.probeReference);
-  const planKey = buildCompletedPlanKey(plan.probeReference);
+  const ref = plan.probeReference;
+  const flowKey = buildCompletedFlowKey(ref);
+  const planKey = buildCompletedPlanKey(ref);
+
+  // Persist disjoint single-fact atomic audit keys first (never written with null, zero cross-field clobbering!)
+  writeProofFact(storage, ref, extractProofFact(plan));
+  writeAttestedFact(storage, ref, realAttestedAt);
+  writeRemSigFact(storage, ref, plan.remainderSentSignature);
 
   let flowKeyDurable = false;
   try {
@@ -704,13 +948,12 @@ function persistIndependentCompletion(storage: StorageLike | null, plan: SafeCas
     flowKeyDurable = false;
   }
 
+  // Real-mode receipts MUST possess a verified on-chain proof unconditionally!
   const canWriteFullReceipt =
-    hasVerifiedOnChainProof(plan) || plan.mode === 'simulated_walkthrough' || plan.probeAmountAtomic === null;
+    plan.mode === 'simulated_walkthrough' ? true : hasVerifiedOnChainProof(plan);
 
   let planKeyDurable = false;
   if (!canWriteFullReceipt) {
-    // A proof-less real-mode snapshot (synthesized from a bare timestamp tombstone on a stale Step 2 tab)
-    // MUST NEVER write to or overwrite `takehome_completed_plan_v1:<ref>`, preserving any concurrent full receipt!
     const checkExisting = readSinglePlanItem(storage, planKey);
     planKeyDurable = Boolean(checkExisting && checkExisting.remainderCompletedAt !== null);
     return flowKeyDurable || planKeyDurable;
@@ -722,10 +965,12 @@ function persistIndependentCompletion(storage: StorageLike | null, plan: SafeCas
     if (existingRaw) {
       const parsed = savedPlanV3Schema.safeParse(JSON.parse(existingRaw));
       if (parsed.success && parsed.data.remainderCompletedAt !== null) {
-        existingPlan = parsed.data;
+        existingPlan = sanitizeUnverifiedProbeFields(parsed.data);
       }
     }
-    const mergedCompleted = existingPlan ? enrichCompletedSameFlowPlan(existingPlan, plan) : plan;
+    const mergedCompleted = existingPlan
+      ? enrichCompletedSameFlowPlan(existingPlan, plan, storage)
+      : enrichCompletedSameFlowPlan(plan, plan, storage);
     const serialized = JSON.stringify(mergedCompleted);
     if (existingPlan && existingRaw === serialized) {
       planKeyDurable = true;
@@ -742,7 +987,7 @@ function persistIndependentCompletion(storage: StorageLike | null, plan: SafeCas
   return flowKeyDurable || planKeyDurable;
 }
 
-function registerV5ItemInFallbackIndex(storage: StorageLike, itemKey: string): void {
+function registerItemInFallbackIndex(storage: StorageLike, itemKey: string): void {
   if (typeof storage.key === 'function') return;
   try {
     const items = new Set<string>();
@@ -775,10 +1020,6 @@ function mergeIntoPlanMap(
   map[key] = selectPreferredPlan(stampedIncoming, existing) ?? stampedIncoming;
 }
 
-/**
- * Loads all active payable plans across legacy tiers (v2 direct < v3 < v4 < legacy v5) and
- * authoritative per-flow v5 keys.
- */
 export function loadPlansMapFromStorage(
   storage: StorageLike | null,
   extraCompletedFlows?: CompletedFlowsMap,
@@ -850,19 +1091,21 @@ export function loadPlansMapFromStorage(
     // Isolate corrupt legacy v4 map JSON
   }
 
-  const v5ItemKeys = collectV5ItemKeysForFullScan(storage);
+  const slotItemKeys = collectSlotItemKeysForFullScan(storage);
   for (const legacySlotKey of Object.keys(map)) {
-    v5ItemKeys.add(`${PLAN_SLOT_KEY_PREFIX}${legacySlotKey}`);
+    slotItemKeys.add(`${PLAN_SLOT_KEY_PREFIX}${legacySlotKey}`);
     try {
       const activeRef = storage.getItem(`${ACTIVE_FLOW_REF_KEY_PREFIX}${legacySlotKey}`);
       if (activeRef) {
-        v5ItemKeys.add(`${PLAN_SLOT_KEY_PREFIX}${legacySlotKey}::${activeRef}`);
+        slotItemKeys.add(`${DONE_PLAN_SLOT_KEY_PREFIX}${legacySlotKey}::${activeRef}`);
+        slotItemKeys.add(`${DRAFT_PLAN_SLOT_KEY_PREFIX}${legacySlotKey}::${activeRef}`);
+        slotItemKeys.add(`${PLAN_SLOT_KEY_PREFIX}${legacySlotKey}::${activeRef}`);
       }
     } catch {
       // Ignore storage read error
     }
   }
-  for (const itemKey of v5ItemKeys) {
+  for (const itemKey of slotItemKeys) {
     const slotPlan = readSinglePlanItem(storage, itemKey);
     if (slotPlan) {
       mergeIntoPlanMap(map, slotPlan, tombstones, storage);
@@ -870,6 +1113,25 @@ export function loadPlansMapFromStorage(
   }
 
   return map;
+}
+
+function readAllPerFlowRecordsForRefInSlot(
+  storage: StorageLike,
+  routeKey: string,
+  inputAmountAtomic: string,
+  probeReference: string,
+): SafeCashoutPlan[] {
+  const found: SafeCashoutPlan[] = [];
+  const doneV6 = readSinglePlanItem(storage, buildDonePlanSlotKey(routeKey, inputAmountAtomic, probeReference));
+  if (doneV6) found.push(sanitizeUnverifiedProbeFields(doneV6));
+  const draftV6 = readSinglePlanItem(storage, buildDraftPlanSlotKey(routeKey, inputAmountAtomic, probeReference));
+  if (draftV6) found.push(sanitizeUnverifiedProbeFields(draftV6));
+  const legacyPerFlowV5 = readSinglePlanItem(
+    storage,
+    buildPlanSlotItemKey(routeKey, inputAmountAtomic, probeReference),
+  );
+  if (legacyPerFlowV5) found.push(sanitizeUnverifiedProbeFields(legacyPerFlowV5));
+  return found;
 }
 
 /**
@@ -892,31 +1154,20 @@ export function loadPlanForSlot(
     }
   }
 
+  const knownRefs = new Set<string>(candidates.map((c) => c.probeReference));
   try {
     const activeRef = storage.getItem(buildActiveFlowRefKey(routeKey, inputAmountAtomic));
     if (activeRef && activeRef.length > 0) {
-      const activePerFlow = readSinglePlanItem(
-        storage,
-        buildPlanSlotItemKey(routeKey, inputAmountAtomic, activeRef),
-      );
-      if (activePerFlow) {
-        recordCompletedFlow(tombstones, activePerFlow);
-        candidates.push(activePerFlow);
-      }
+      knownRefs.add(activeRef);
     }
   } catch {
     // Isolate storage read error
   }
 
-  // Also load any per-flow v5 records corresponding to known legacy candidates in this slot
-  for (const cand of [...candidates]) {
-    const perFlow = readSinglePlanItem(
-      storage,
-      buildPlanSlotItemKey(routeKey, inputAmountAtomic, cand.probeReference),
-    );
-    if (perFlow) {
-      recordCompletedFlow(tombstones, perFlow);
-      candidates.push(perFlow);
+  for (const ref of knownRefs) {
+    for (const rec of readAllPerFlowRecordsForRefInSlot(storage, routeKey, inputAmountAtomic, ref)) {
+      recordCompletedFlow(tombstones, rec);
+      candidates.push(rec);
     }
   }
 
@@ -928,11 +1179,6 @@ export function loadPlanForSlot(
   return best;
 }
 
-/**
- * Surfaces any archived legacy v2 swap plan or quarantined suspicious v3 swap record (single key OR map)
- * for read-only reference, filtering `LEGACY_V3_MAP_KEY` strictly by `routeKey` prefix BEFORE schema
- * validation so other routes' legacy entries are NEVER validated or inspected.
- */
 export function loadLegacySwapPlanForRoute(
   storage: StorageLike | null,
   routeKey: string,
@@ -989,114 +1235,198 @@ export function loadLegacySwapPlanForRoute(
 }
 
 /**
- * Persists `plan` into its OWN disjoint per-flow slot key
- * (`takehome_plan_v5:<routeKey>::<inputAmountAtomic>::<probeReference>`), updates the slot's
- * active-flow pointer (`takehome_active_ref_v1:<routeKey>::<inputAmountAtomic>`), and (ONLY when
- * `plan` is genuinely completed!) writes write-once / monotonic-enrichment completion keys.
- *
- * Key properties:
- * 1. Different flows on the same `(routeKey, inputAmountAtomic)` slot write to completely disjoint
- *    keys, so Flow B can NEVER overwrite Flow A's completed record even under arbitrary write
- *    interleavings and quota errors.
- * 2. Uncompleted snapshots NEVER write to `takehome_completed_plan_v1:<ref>` or `takehome_completed_flow_v1:<ref>`,
- *    and skip overwriting their own per-flow slot key if disk already holds a completed copy.
- * 3. Every legacy completed candidate in the slot is checked individually (not after `updatedAt` masking)
- *    and must have a durable independent completion key before the slot's active pointer switches to a different flow.
+ * Persists `plan` with disjoint draft vs. completed keys and single-fact atomic audit keys:
+ * - Uncompleted plans write ONLY to `takehome_draft_v6:<slot>::<ref>` (never touching `takehome_done_plan_v6:<slot>::<ref>`).
+ * - Completed plans write to `takehome_done_plan_v6:<slot>::<ref>` + atomic single-fact keys.
+ * - `AMBIGUOUS` locks uncompleted flows fail-closed across tabs (`takehome_fact_ambiguous_v1:<ref>`).
+ * - `activeRefKey` only advances after verifying the target flow's record is actually readable back on disk!
  */
 export function savePlanToStorage(
   storage: StorageLike | null,
   plan: SafeCashoutPlan,
   extraCompletedFlows?: CompletedFlowsMap,
 ): SafeCashoutPlan {
-  const perFlowItemKey = buildPlanSlotItemKey(plan.routeKey, plan.inputAmountAtomic, plan.probeReference);
-  const activeRefKey = buildActiveFlowRefKey(plan.routeKey, plan.inputAmountAtomic);
+  const cleanIncoming = sanitizeUnverifiedProbeFields(plan);
+  const draftKey = buildDraftPlanSlotKey(cleanIncoming.routeKey, cleanIncoming.inputAmountAtomic, cleanIncoming.probeReference);
+  const doneKey = buildDonePlanSlotKey(cleanIncoming.routeKey, cleanIncoming.inputAmountAtomic, cleanIncoming.probeReference);
+  const activeRefKey = buildActiveFlowRefKey(cleanIncoming.routeKey, cleanIncoming.inputAmountAtomic);
   const tombstones: CompletedFlowsMap = { ...(extraCompletedFlows ?? {}) };
 
   if (!storage) {
-    return applyCompletedTombstone(plan, tombstones, null) ?? plan;
+    return applyCompletedTombstone(cleanIncoming, tombstones, null) ?? cleanIncoming;
   }
 
-  // 1. Read ONLY this slot's legacy candidates + current active flow (zero cross-route reads!)
+  // 1. Read ONLY this slot's candidates (legacy + current activeRef + own ref)
   const { payable: slotCandidates, tombstones: legacyTombstones } = readLegacySlotCandidates(
     storage,
-    plan.routeKey,
-    plan.inputAmountAtomic,
+    cleanIncoming.routeKey,
+    cleanIncoming.inputAmountAtomic,
   );
   for (const [ref, ts] of Object.entries(legacyTombstones)) {
     const earliest = pickEarliestIso(tombstones[ref] ?? null, ts);
     if (earliest) tombstones[ref] = earliest;
   }
 
+  let previousActiveRef: string | null = null;
   try {
-    const currentActiveRef = storage.getItem(activeRefKey);
-    if (currentActiveRef && currentActiveRef.length > 0 && currentActiveRef !== plan.probeReference) {
-      const currentActivePlan = readSinglePlanItem(
+    previousActiveRef = storage.getItem(activeRefKey);
+    if (previousActiveRef && previousActiveRef.length > 0 && previousActiveRef !== cleanIncoming.probeReference) {
+      for (const rec of readAllPerFlowRecordsForRefInSlot(
         storage,
-        buildPlanSlotItemKey(plan.routeKey, plan.inputAmountAtomic, currentActiveRef),
-      );
-      if (currentActivePlan) {
-        recordCompletedFlow(tombstones, currentActivePlan);
-        slotCandidates.push(currentActivePlan);
+        cleanIncoming.routeKey,
+        cleanIncoming.inputAmountAtomic,
+        previousActiveRef,
+      )) {
+        recordCompletedFlow(tombstones, rec);
+        slotCandidates.push(rec);
       }
     }
   } catch {
     // Isolate storage read error
   }
 
-  // 2. Read THIS flow's own existing per-flow record right before merging
-  const existingOwnPerFlow = readSinglePlanItem(storage, perFlowItemKey);
-  if (existingOwnPerFlow) {
-    recordCompletedFlow(tombstones, existingOwnPerFlow);
+  const ownExistingRecords = readAllPerFlowRecordsForRefInSlot(
+    storage,
+    cleanIncoming.routeKey,
+    cleanIncoming.inputAmountAtomic,
+    cleanIncoming.probeReference,
+  );
+  for (const rec of ownExistingRecords) {
+    recordCompletedFlow(tombstones, rec);
   }
-  const sameFlowLegacy = slotCandidates.filter((c) => c.probeReference === plan.probeReference);
-  let sameFlowDisk: SafeCashoutPlan | null = existingOwnPerFlow;
-  for (const cand of sameFlowLegacy) {
+
+  const sameFlowCandidates = [
+    ...ownExistingRecords,
+    ...slotCandidates.filter((c) => c.probeReference === cleanIncoming.probeReference),
+  ];
+  let sameFlowDisk: SafeCashoutPlan | null = null;
+  for (const cand of sameFlowCandidates) {
     sameFlowDisk = selectPreferredPlan(sameFlowDisk, cand);
   }
 
-  const preMergedOwn = sameFlowDisk ? selectPreferredPlan(plan, sameFlowDisk) ?? plan : plan;
-  const effectivePlan = applyCompletedTombstone(preMergedOwn, tombstones, storage) ?? preMergedOwn;
+  // 2. Check if this probeReference was ALREADY completed on disk/memory BEFORE this write
+  const priorCompletedAt = getCompletedFlowTimestamp(storage, cleanIncoming.probeReference, tombstones, {
+    routeKey: cleanIncoming.routeKey,
+    inputAmountAtomic: cleanIncoming.inputAmountAtomic,
+  });
 
-  // 3. ONLY genuinely completed flows (`plan.remainderCompletedAt !== null`) write to independent completion keys
-  if (plan.remainderCompletedAt !== null && effectivePlan.remainderCompletedAt !== null) {
-    recordCompletedFlow(tombstones, effectivePlan);
-    persistIndependentCompletion(storage, effectivePlan);
-  }
-
-  // 4. Write to THIS flow's own disjoint per-flow key (never overwriting an already-completed own record with an uncompleted one)
-  const latestOwnBeforeWrite = readSinglePlanItem(storage, perFlowItemKey);
-  const finalOwnPlan = selectPreferredPlan(effectivePlan, latestOwnBeforeWrite) ?? effectivePlan;
-  const skipUncompletedWriteOverCompleted = Boolean(
-    plan.remainderCompletedAt === null && latestOwnBeforeWrite && latestOwnBeforeWrite.remainderCompletedAt !== null,
-  );
-
-  if (!skipUncompletedWriteOverCompleted) {
-    try {
-      storage.setItem(perFlowItemKey, JSON.stringify(finalOwnPlan));
-      registerV5ItemInFallbackIndex(storage, perFlowItemKey);
-    } catch {
-      // Ignore storage quota / security errors
+  // 3. Enforce fail-closed AMBIGUOUS lock across tabs if flow was NOT already completed
+  if (!priorCompletedAt) {
+    if (cleanIncoming.probeStatus === 'AMBIGUOUS') {
+      writeAmbiguousFact(storage, cleanIncoming.probeReference, {
+        checkedAt: cleanIncoming.probeCheckedAt ?? cleanIncoming.updatedAt,
+        detail: cleanIncoming.probeDetail,
+      });
+    }
+    const existingAmb =
+      readAmbiguousFact(storage, cleanIncoming.probeReference) ??
+      (sameFlowDisk?.probeStatus === 'AMBIGUOUS'
+        ? { checkedAt: sameFlowDisk.probeCheckedAt ?? sameFlowDisk.updatedAt, detail: sameFlowDisk.probeDetail }
+        : null);
+    if (existingAmb && cleanIncoming.probeStatus !== 'AMBIGUOUS') {
+      const lockedPlan = applyAmbiguousLock(cleanIncoming, existingAmb);
+      let ownReadable = false;
+      try {
+        storage.setItem(draftKey, JSON.stringify(lockedPlan));
+        registerItemInFallbackIndex(storage, draftKey);
+        ownReadable = readSinglePlanItem(storage, draftKey) !== null;
+      } catch {
+        ownReadable = readSinglePlanItem(storage, draftKey) !== null;
+      }
+      if (ownReadable && (!previousActiveRef || previousActiveRef === lockedPlan.probeReference)) {
+        try {
+          storage.setItem(activeRefKey, lockedPlan.probeReference);
+        } catch {
+          // Ignore storage quota / security errors
+        }
+      }
+      return lockedPlan;
     }
   }
 
-  // 5. Check EVERY completed candidate from a different flow in this slot individually (no updatedAt masking!):
-  //    ensure each has a durable completion record (independent key OR its own disjoint per-flow key) before advancing activeRefKey!
+  // 4. Record atomic verified proof / real attestation facts whenever genuinely present on incoming plan
+  if (hasVerifiedOnChainProof(cleanIncoming)) {
+    writeProofFact(storage, cleanIncoming.probeReference, extractProofFact(cleanIncoming));
+  }
+  const realAttestedAt =
+    cleanIncoming.probeStatus === 'CREDIT_USER_ATTESTED' && cleanIncoming.creditAttestedAt
+      ? cleanIncoming.creditAttestedAt
+      : sameFlowDisk?.creditAttestedAt ?? null;
+  if (cleanIncoming.probeStatus === 'CREDIT_USER_ATTESTED' && cleanIncoming.creditAttestedAt) {
+    writeAttestedFact(storage, cleanIncoming.probeReference, cleanIncoming.creditAttestedAt);
+  }
+  if (cleanIncoming.remainderSentSignature) {
+    writeRemSigFact(storage, cleanIncoming.probeReference, cleanIncoming.remainderSentSignature);
+  }
+
+  const preMergedOwn = sameFlowDisk ? selectPreferredPlan(cleanIncoming, sameFlowDisk) ?? cleanIncoming : cleanIncoming;
+  const effectivePlan = applyCompletedTombstone(preMergedOwn, tombstones, storage) ?? preMergedOwn;
+
+  // 5. Write to COMPLETELY SEPARATE keys for completed (`doneKey`) vs. uncompleted (`draftKey`)!
+  let ownRecordDurable = false;
+  if (cleanIncoming.remainderCompletedAt !== null && effectivePlan.remainderCompletedAt !== null) {
+    recordCompletedFlow(tombstones, effectivePlan);
+    persistIndependentCompletion(storage, effectivePlan, realAttestedAt);
+    const latestDone = readSinglePlanItem(storage, doneKey);
+    const mergedDone = latestDone
+      ? enrichCompletedSameFlowPlan(latestDone, effectivePlan, storage)
+      : enrichCompletedSameFlowPlan(effectivePlan, effectivePlan, storage);
+    try {
+      storage.setItem(doneKey, JSON.stringify(mergedDone));
+      registerItemInFallbackIndex(storage, doneKey);
+    } catch {
+      // Ignore storage quota / security errors
+    }
+    const readBackDone = readSinglePlanItem(storage, doneKey);
+    ownRecordDurable = Boolean(readBackDone && readBackDone.remainderCompletedAt !== null);
+  } else if (effectivePlan.remainderCompletedAt === null) {
+    // Uncompleted snapshot writes ONLY to `draftKey` — NEVER touches `doneKey` or completion keys!
+    try {
+      storage.setItem(draftKey, JSON.stringify(effectivePlan));
+      registerItemInFallbackIndex(storage, draftKey);
+    } catch {
+      // Ignore storage quota / security errors
+    }
+    ownRecordDurable = readSinglePlanItem(storage, draftKey) !== null;
+  } else {
+    // Incoming was uncompleted, stamped completed by an existing tombstone/done record already on disk
+    ownRecordDurable =
+      readSinglePlanItem(storage, doneKey) !== null ||
+      ownExistingRecords.some((r) => r.remainderCompletedAt !== null);
+  }
+
+  const finalOwnPlan = applyCompletedTombstone(effectivePlan, tombstones, storage) ?? effectivePlan;
+
+  // 6. Do NOT advance `activeRefKey` if our own record failed to persist on disk (prevents pointing at null!)
+  if (!ownRecordDurable) {
+    return finalOwnPlan;
+  }
+
+  // 7. Verify every completed candidate from a different flow in this slot is durably preserved before switching activeRefKey
   for (const cand of slotCandidates) {
     const stampedCand = applyCompletedTombstone(cand, tombstones, storage) ?? cand;
     if (stampedCand.remainderCompletedAt !== null && stampedCand.probeReference !== finalOwnPlan.probeReference) {
-      const independentOk = persistIndependentCompletion(storage, stampedCand);
-      const ownPerFlowCopy = readSinglePlanItem(
+      const candRealAttested = cand.creditAttestedAt;
+      const independentOk = persistIndependentCompletion(storage, stampedCand, candRealAttested);
+      const candDone = readSinglePlanItem(
         storage,
-        buildPlanSlotItemKey(plan.routeKey, plan.inputAmountAtomic, stampedCand.probeReference),
+        buildDonePlanSlotKey(cleanIncoming.routeKey, cleanIncoming.inputAmountAtomic, stampedCand.probeReference),
       );
-      const perFlowDurable = Boolean(ownPerFlowCopy && ownPerFlowCopy.remainderCompletedAt !== null);
+      const candLegacyV5 = readSinglePlanItem(
+        storage,
+        buildPlanSlotItemKey(cleanIncoming.routeKey, cleanIncoming.inputAmountAtomic, stampedCand.probeReference),
+      );
+      const perFlowDurable = Boolean(
+        (candDone && candDone.remainderCompletedAt !== null) ||
+          (candLegacyV5 && candLegacyV5.remainderCompletedAt !== null),
+      );
       if (!independentOk && !perFlowDurable) {
         return finalOwnPlan;
       }
     }
   }
 
-  // 6. Advance active-flow pointer ONLY if finalOwnPlan beats the current best slot candidate
+  // 8. Advance active-flow pointer ONLY if finalOwnPlan beats the current best slot candidate
   let bestSlotPlan: SafeCashoutPlan | null = finalOwnPlan;
   for (const cand of slotCandidates) {
     const stampedCand = applyCompletedTombstone(cand, tombstones, storage) ?? cand;

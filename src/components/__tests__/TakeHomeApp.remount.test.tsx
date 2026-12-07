@@ -610,4 +610,58 @@ describe('TakeHomeApp + SafeCashoutStepper route-switch remount & tombstone regr
     expect(persisted?.probeSlot).toBe(expectedSlot);
     expect(persisted?.probeCheckedAt).toBe(expectedCheckedAt);
   });
+
+  it('refuses to unlock remainder when stale Tab 2 clicks Credited in OKX after Tab 1 recorded AMBIGUOUS duplicate transfers', async () => {
+    const receipt = buildFixtureReceipt();
+    const okxRoute = receipt.rankedRoutes.find((r) => r.exchangeId === 'okex')!;
+
+    // Tab 2 mounts with single-match ONCHAIN_VERIFIED_AWAITING_CREDIT
+    const verifiedPlan = applyOnChainProbeResult(
+      createSafeCashoutPlan({
+        planId: 'plan-ambiguous-crosstab-dom',
+        mode: 'real',
+        route: okxRoute,
+        inputAmount: 500,
+        swapAmountConfirmedByUser: true,
+        totalSellAmount: 500,
+        depositAddress: DEPOSIT_ADDR,
+        probeReference: PROBE_REF_A,
+        remainderReference: REM_REF_A,
+        nowIso: '2026-12-07T11:50:00.000Z',
+      }),
+      {
+        status: 'ONCHAIN_VERIFIED_AWAITING_CREDIT',
+        signature: 'SigAmbDom111111111111111111111111111111111111111111111111111111111111111111111111111111',
+        slot: 310_000_055,
+        detail: 'Single match',
+        checkedAt: '2026-12-07T11:51:00.000Z',
+      },
+    );
+    savePlanToStorage(window.localStorage, verifiedPlan);
+
+    await act(async () => {
+      root.render(React.createElement(TakeHomeApp, { initialReceipt: receipt }));
+    });
+
+    // Meanwhile Tab 1 detects a second duplicate transfer on-chain and saves AMBIGUOUS
+    const ambiguousPlan = applyOnChainProbeResult(verifiedPlan, {
+      status: 'AMBIGUOUS',
+      signature: null,
+      slot: null,
+      detail: '2 duplicate transfers matched reference — locked fail-closed.',
+      checkedAt: '2026-12-07T11:52:00.000Z',
+    });
+    savePlanToStorage(window.localStorage, ambiguousPlan);
+
+    // Stale Tab 2 clicks "Credited in OKX" at a strictly later timestamp
+    vi.setSystemTime(new Date('2026-12-07T12:00:20.000Z'));
+    await act(async () => {
+      findButtonByText(container, 'Credited in OKX').click();
+    });
+
+    // Stale Tab 2 MUST adopt AMBIGUOUS fail-closed and NEVER render Send Remainder!
+    expect(container.querySelectorAll('a[href^="solana:"]').length).toBe(0);
+    expect(container.textContent).toContain('2 duplicate transfers matched reference');
+    expect(loadPlanForSlot(window.localStorage, okxRoute.routeKey, '500000000')?.probeStatus).toBe('AMBIGUOUS');
+  });
 });
