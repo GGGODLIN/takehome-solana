@@ -445,10 +445,26 @@ function canConfirmKeyAbsentWithoutGetItem(storage: StorageLike, targetKey: stri
     if (typeof storage.length !== 'number' || typeof storage.key !== 'function') {
       return false;
     }
-    for (let i = 0; i < storage.length; i += 1) {
-      if (storage.key(i) === targetKey) {
+    const initialLen = storage.length;
+    if (!Number.isInteger(initialLen) || initialLen < 0) {
+      return false;
+    }
+    const seenKeys = new Set<string>();
+    for (let i = 0; i < initialLen; i += 1) {
+      const k = storage.key(i);
+      if (typeof k !== 'string' || k.length === 0) {
         return false;
       }
+      if (k === targetKey) {
+        return false;
+      }
+      seenKeys.add(k);
+      if (storage.length !== initialLen) {
+        return false;
+      }
+    }
+    if (storage.length !== initialLen || seenKeys.size !== initialLen) {
+      return false;
     }
     return true;
   } catch {
@@ -457,9 +473,7 @@ function canConfirmKeyAbsentWithoutGetItem(storage: StorageLike, targetKey: stri
 }
 
 function hasAnyLegacy18LeafAtHex16(storage: StorageLike, scopePrefix: string, hex16: string): boolean {
-  if (safeStorageGetItem(storage, `${scopePrefix}:B:${hex16}`) !== null) {
-    return true;
-  }
+  // Check ONLY actual 18-hex leaf keys `:L:${hex16}<00..ff>` (never `:B:${hex16}`, which may be an orphan branch marker!).
   const leaf18Prefix = `${scopePrefix}:L:${hex16}`;
   for (let b = 0; b < 256; b += 1) {
     const hh = b.toString(16).padStart(2, '0');
@@ -1025,21 +1039,38 @@ function writeTrieAndShardDoneTimestamp(
           storage.setItem(shardKey, chosenIso);
         }
         if (readRawAmbiguousFact(storage, probeReference) === null) {
-          const afterShardRead = tryStorageGetItem(storage, shardKey);
-          if (afterShardRead.ok) {
-            const afterParsed = parseDoneTsRaw(afterShardRead.value);
-            if (afterParsed) {
-              const afterChosen = normalizeUnsealedIso(pickEarliestIso(afterParsed.iso, chosenIso) ?? afterParsed.iso);
-              if (afterParsed.sealedBeforeAmb || readRawAmbiguousFact(storage, probeReference) === null) {
-                const sealedAfter = sealIsoSameByteLength(afterChosen);
-                if (afterShardRead.value !== sealedAfter) {
-                  storage.setItem(shardKey, sealedAfter);
-                }
-              }
-              if (parseDoneTsRaw(safeStorageGetItem(storage, shardKey))?.sealedBeforeAmb) {
-                anyDoneTsSealed = true;
-              }
+          let prevShardSnap = tryStorageGetItem(storage, shardKey);
+          for (let spin = 0; spin < 8; spin += 1) {
+            if (!prevShardSnap.ok) break;
+            const afterParsed = parseDoneTsRaw(prevShardSnap.value);
+            if (!afterParsed) break;
+            const afterChosen = normalizeUnsealedIso(
+              pickEarliestIso(afterParsed.iso, chosenIso) ?? afterParsed.iso,
+            );
+            const sealedAfter = sealIsoSameByteLength(afterChosen);
+            if (prevShardSnap.value === sealedAfter) {
+              anyDoneTsSealed = true;
+              break;
             }
+            const ambDuringSeal = readRawAmbiguousFact(storage, probeReference);
+            if (
+              ambDuringSeal !== null &&
+              !afterParsed.sealedBeforeAmb &&
+              readWinningAmbiguousFact(storage, probeReference, hintSlot) !== null
+            ) {
+              break;
+            }
+            const verifyShardSnap = tryStorageGetItem(storage, shardKey);
+            if (!verifyShardSnap.ok) break;
+            if (verifyShardSnap.value !== prevShardSnap.value) {
+              prevShardSnap = verifyShardSnap;
+              continue;
+            }
+            storage.setItem(shardKey, sealedAfter);
+            if (parseDoneTsRaw(safeStorageGetItem(storage, shardKey))?.sealedBeforeAmb) {
+              anyDoneTsSealed = true;
+            }
+            break;
           }
         }
       }
@@ -2386,19 +2417,31 @@ function persistIndependentCompletion(
             flowKeyDurable = Boolean(verified && verified.length > 0);
           }
           if (flowKeyDurable && !doneTsSealed && readRawAmbiguousFact(storage, ref) === null) {
-            const afterRead = tryStorageGetItem(storage, flowKey);
-            if (afterRead.ok) {
-              const afterParsed = parseDoneTsRaw(afterRead.value);
+            let prevFlowSnap = tryStorageGetItem(storage, flowKey);
+            for (let spin = 0; spin < 8; spin += 1) {
+              if (!prevFlowSnap.ok) break;
+              const afterParsed = parseDoneTsRaw(prevFlowSnap.value);
               const afterChosen = normalizeUnsealedIso(
                 pickEarliestIso(afterParsed?.iso ?? null, targetTs) ?? targetTs,
               );
               const sealedAfter = sealIsoSameByteLength(afterChosen);
+              if (prevFlowSnap.value === sealedAfter) break;
+              const ambDuringSeal = readRawAmbiguousFact(storage, ref);
               if (
-                (afterParsed?.sealedBeforeAmb || readRawAmbiguousFact(storage, ref) === null) &&
-                afterRead.value !== sealedAfter
+                ambDuringSeal !== null &&
+                !afterParsed?.sealedBeforeAmb &&
+                readWinningAmbiguousFact(storage, ref, hintSlot) !== null
               ) {
-                storage.setItem(flowKey, sealedAfter);
+                break;
               }
+              const verifyFlowSnap = tryStorageGetItem(storage, flowKey);
+              if (!verifyFlowSnap.ok) break;
+              if (verifyFlowSnap.value !== prevFlowSnap.value) {
+                prevFlowSnap = verifyFlowSnap;
+                continue;
+              }
+              storage.setItem(flowKey, sealedAfter);
+              break;
             }
           }
         }
@@ -2501,6 +2544,20 @@ function persistIndependentCompletion(
       }
     }
 
+    for (let spin = 0; spin < 8; spin += 1) {
+      const verifyBeforeFirstWrite = tryStorageGetItem(storage, planKey);
+      if (!verifyBeforeFirstWrite.ok && !canConfirmKeyAbsentWithoutGetItem(storage, planKey)) {
+        return flowKeyDurable;
+      }
+      if (verifyBeforeFirstWrite.ok && verifyBeforeFirstWrite.value !== existingRaw) {
+        existingRaw = verifyBeforeFirstWrite.value;
+        built = buildPlanCandidateFromRaw(existingRaw);
+        if (built.rawWasSealed) mustSealPlan = true;
+        continue;
+      }
+      break;
+    }
+
     if (mustSealPlan) {
       const sealedPlanStr = JSON.stringify({
         ...built.cleanSerializable,
@@ -2530,22 +2587,33 @@ function persistIndependentCompletion(
         built.cleanSerializable.remainderCompletedAt &&
         readRawAmbiguousFact(storage, ref) === null
       ) {
-        // Re-read & merge `planKey` right before sealing so any earlier timestamp persisted during `setItem` is preserved!
-        const postWritePlanRead = tryStorageGetItem(storage, planKey);
-        if (postWritePlanRead.ok) {
-          const postBuilt = buildPlanCandidateFromRaw(postWritePlanRead.value);
+        // Fixed-point stabilize loop: re-read & merge `planKey` and verify no mutation occurred during `ambKey` check!
+        let prevPlanSnap = tryStorageGetItem(storage, planKey);
+        for (let spin = 0; spin < 8; spin += 1) {
+          if (!prevPlanSnap.ok) break;
+          const postBuilt = buildPlanCandidateFromRaw(prevPlanSnap.value);
+          if (!postBuilt.cleanSerializable.remainderCompletedAt) break;
+          const sealedAfterPlanStr = JSON.stringify({
+            ...postBuilt.cleanSerializable,
+            remainderCompletedAt: sealIsoSameByteLength(postBuilt.cleanSerializable.remainderCompletedAt),
+          });
+          if (prevPlanSnap.value === sealedAfterPlanStr) break;
+          const ambDuringSeal = readRawAmbiguousFact(storage, ref);
           if (
-            postBuilt.cleanSerializable.remainderCompletedAt &&
-            (postBuilt.rawWasSealed || readRawAmbiguousFact(storage, ref) === null)
+            ambDuringSeal !== null &&
+            !postBuilt.rawWasSealed &&
+            readWinningAmbiguousFact(storage, ref, hintSlot) !== null
           ) {
-            const sealedAfterPlanStr = JSON.stringify({
-              ...postBuilt.cleanSerializable,
-              remainderCompletedAt: sealIsoSameByteLength(postBuilt.cleanSerializable.remainderCompletedAt),
-            });
-            if (postWritePlanRead.value !== sealedAfterPlanStr) {
-              storage.setItem(planKey, sealedAfterPlanStr);
-            }
+            break;
           }
+          const verifyPlanSnap = tryStorageGetItem(storage, planKey);
+          if (!verifyPlanSnap.ok) break;
+          if (verifyPlanSnap.value !== prevPlanSnap.value) {
+            prevPlanSnap = verifyPlanSnap;
+            continue;
+          }
+          storage.setItem(planKey, sealedAfterPlanStr);
+          break;
         }
       }
     }
@@ -3273,6 +3341,23 @@ export function savePlanToStorage(
     }
 
     if (canWriteDoneKey) {
+      for (let spin = 0; spin < 8; spin += 1) {
+        const verifyBeforeFirstDone = tryStorageGetItem(storage, doneKey);
+        if (!verifyBeforeFirstDone.ok && !canConfirmKeyAbsentWithoutGetItem(storage, doneKey)) {
+          canWriteDoneKey = false;
+          break;
+        }
+        if (verifyBeforeFirstDone.ok && verifyBeforeFirstDone.value !== latestDoneRaw) {
+          latestDoneRaw = verifyBeforeFirstDone.value;
+          builtDone = buildDoneCandidateFromRaw(latestDoneRaw);
+          if (builtDone.rawWasSealed) mustSealDone = true;
+          continue;
+        }
+        break;
+      }
+    }
+
+    if (canWriteDoneKey) {
       rememberSlotKeyForAdapter(storage, doneKey);
       try {
         if (mustSealDone && builtDone.toWriteDone.remainderCompletedAt) {
@@ -3290,23 +3375,9 @@ export function savePlanToStorage(
             builtDone.toWriteDone.remainderCompletedAt &&
             readRawAmbiguousFact(storage, cleanIncoming.probeReference) === null
           ) {
-            // Re-read & merge `doneKey` right before sealing so any earlier timestamp persisted during `setItem` is preserved!
-            const postWriteDoneRead = tryStorageGetItem(storage, doneKey);
-            if (postWriteDoneRead.ok) {
-              const postBuiltDone = buildDoneCandidateFromRaw(postWriteDoneRead.value);
-              if (
-                postBuiltDone.toWriteDone.remainderCompletedAt &&
-                (postBuiltDone.rawWasSealed || readRawAmbiguousFact(storage, cleanIncoming.probeReference) === null)
-              ) {
-                const sealedAfterDoneStr = JSON.stringify({
-                  ...postBuiltDone.toWriteDone,
-                  remainderCompletedAt: sealIsoSameByteLength(postBuiltDone.toWriteDone.remainderCompletedAt),
-                });
-                if (postWriteDoneRead.value !== sealedAfterDoneStr) {
-                  storage.setItem(doneKey, sealedAfterDoneStr);
-                }
-              }
-            } else if (canConfirmKeyAbsentWithoutGetItem(storage, doneKey)) {
+            // Fixed-point stabilize loop: re-read & merge `doneKey` and verify no mutation occurred during `ambKey` check!
+            let prevDoneSnap = tryStorageGetItem(storage, doneKey);
+            if (!prevDoneSnap.ok && canConfirmKeyAbsentWithoutGetItem(storage, doneKey)) {
               storage.setItem(
                 doneKey,
                 JSON.stringify({
@@ -3314,6 +3385,33 @@ export function savePlanToStorage(
                   remainderCompletedAt: sealIsoSameByteLength(builtDone.toWriteDone.remainderCompletedAt),
                 }),
               );
+            } else {
+              for (let spin = 0; spin < 8; spin += 1) {
+                if (!prevDoneSnap.ok) break;
+                const postBuiltDone = buildDoneCandidateFromRaw(prevDoneSnap.value);
+                if (!postBuiltDone.toWriteDone.remainderCompletedAt) break;
+                const sealedAfterDoneStr = JSON.stringify({
+                  ...postBuiltDone.toWriteDone,
+                  remainderCompletedAt: sealIsoSameByteLength(postBuiltDone.toWriteDone.remainderCompletedAt),
+                });
+                if (prevDoneSnap.value === sealedAfterDoneStr) break;
+                const ambDuringSeal = readRawAmbiguousFact(storage, cleanIncoming.probeReference);
+                if (
+                  ambDuringSeal !== null &&
+                  !postBuiltDone.rawWasSealed &&
+                  readWinningAmbiguousFact(storage, cleanIncoming.probeReference, slotHint) !== null
+                ) {
+                  break;
+                }
+                const verifyDoneSnap = tryStorageGetItem(storage, doneKey);
+                if (!verifyDoneSnap.ok) break;
+                if (verifyDoneSnap.value !== prevDoneSnap.value) {
+                  prevDoneSnap = verifyDoneSnap;
+                  continue;
+                }
+                storage.setItem(doneKey, sealedAfterDoneStr);
+                break;
+              }
             }
           }
         }

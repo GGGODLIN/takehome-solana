@@ -3685,5 +3685,142 @@ describe('TakeHome R4 regression suite — plan storage, quote matching, shared 
     expect(loadCompletedPlanByRef(preserveStorage, preserveErrRef)?.remainderCompletedAt).toBe(
       '2026-12-07T11:04:00.000Z',
     );
+
+    // 11a. R26 Medium #1: Inner `11:04` completion saved DURING the final `ambKey` check right before the 2nd
+    // sealing `setItem` across ALL 4 completion prefixes (`done_plan_v6`, `completed_plan_v1`, `completed_flow_v1`,
+    // `fact_done_ts_v1`) MUST re-verify and preserve `11:04` (never overwriting back to `11:08`)!
+    const ambHookRefs = [
+      '5ZWj7a1f8tWkjBESHKgrLmXshuXxqeY9SYcfbshpAqPg',
+      '5ZWj7a1f8tWkjBESHKgrLmXshuXxqeY9SYcfbshpAqPh',
+      '5ZWj7a1f8tWkjBESHKgrLmXshuXxqeY9SYcfbshpAqPj',
+      '5ZWj7a1f8tWkjBESHKgrLmXshuXxqeY9SYcfbshpAqPk',
+    ] as const;
+    for (let idx = 0; idx < completionPrefixes.length; idx += 1) {
+      const prefix = completionPrefixes[idx]!;
+      const ambHookRef = ambHookRefs[idx]!;
+      const ambHookRaw: Record<string, string> = {};
+      let firstUnsealedStored = false;
+      let targetReReadAfterFirst = false;
+      let ambHookFired = false;
+      let inInner = false;
+      const ambHookStorage: StorageLike = {
+        getItem: (k) => {
+          if (!inInner && firstUnsealedStored && k.startsWith(prefix)) {
+            targetReReadAfterFirst = true;
+          }
+          if (
+            !inInner &&
+            !ambHookFired &&
+            targetReReadAfterFirst &&
+            k === `takehome_fact_ambiguous_v1:${ambHookRef}`
+          ) {
+            ambHookFired = true;
+            inInner = true;
+            savePlanToStorage(ambHookStorage, {
+              ...doneA,
+              probeReference: ambHookRef,
+              remainderCompletedAt: '2026-12-07T11:04:00.000Z',
+            });
+            inInner = false;
+          }
+          return k in ambHookRaw ? ambHookRaw[k]! : null;
+        },
+        setItem: (k, v) => {
+          if (!k.startsWith(prefix)) {
+            throw new Error('QuotaExceededError');
+          }
+          ambHookRaw[k] = v;
+          if (!inInner) {
+            firstUnsealedStored = true;
+          }
+        },
+        get length() {
+          return Object.keys(ambHookRaw).length;
+        },
+        key: (i) => Object.keys(ambHookRaw)[i] ?? null,
+      };
+      const ambHookOut = savePlanToStorage(ambHookStorage, { ...doneA, probeReference: ambHookRef });
+      expect(ambHookFired).toBe(true);
+      expect(ambHookOut.remainderCompletedAt).toBe('2026-12-07T11:04:00.000Z');
+      expect(getCompletedFlowTimestamp(ambHookStorage, ambHookRef)).toBe('2026-12-07T11:04:00.000Z');
+    }
+
+    // 11b. R26 Medium #2: Sole 16-hex leaf (`mixRefB`) + residual `:B:${hex16Tie}` branch marker with ZERO 18-hex
+    // leaves + stale `activeRefKey` (`mixRefA`, whose hash > `mixRefB`'s hash) MUST still select `mixRefB`!
+    const orphanBranchRaw: Record<string, string> = {
+      [`takehome_draft_v6:${slotKey}::${mixRefA}`]: JSON.stringify({ ...baseA, probeReference: mixRefA }),
+      [`takehome_draft_v6:${slotKey}::${mixRefB}`]: JSON.stringify({ ...flowB, probeReference: mixRefB }),
+      [`takehome_flow_born_v1:${mixRefA}`]: JSON.stringify({ bornMs: sameTieMs, seq: 1 }),
+      [`takehome_flow_born_v1:${mixRefB}`]: JSON.stringify({ bornMs: sameTieMs, seq: 1 }),
+      [`takehome_active_ref_v1:${slotKey}`]: mixRefA,
+      [`takehome_slot_birth_v1:${slotKey}:L:${hex16Tie}`]: mixRefB,
+      [`takehome_slot_birth_v1:${slotKey}:B:${hex16Tie}`]: '1',
+    };
+    for (let d = 1; d < 16; d += 1) {
+      orphanBranchRaw[`takehome_slot_birth_v1:${slotKey}:B:${hex16Tie.slice(0, d)}`] = '1';
+    }
+    vi.resetModules();
+    const orphanBranchMod = await import('../plan-storage');
+    expect(
+      orphanBranchMod.loadPlanForSlot(createMemoryStorage(orphanBranchRaw), swapRoute.routeKey, '3000000000')
+        ?.probeReference,
+    ).toBe(mixRefB);
+
+    // 11c. R26 Medium #3: Incomplete enumeration (`key(i)` returning `null` at a valid index OR `length` shrinking
+    // mid-enumeration) when `doneKey` temporarily fails `getItem` MUST fail closed and preserve `11:04`!
+    for (const mode of ['sparse-null', 'shrink-mid-scan'] as const) {
+      const enumErrRef =
+        mode === 'sparse-null'
+          ? '5ZWj7a1f8tWkjBESHKgrLmXshuXxqeY9SYcfbshpAqPm'
+          : '5ZWj7a1f8tWkjBESHKgrLmXshuXxqeY9SYcfbshpAqPn';
+      const enumDoneKey = buildDonePlanSlotKey(swapRoute.routeKey, '3000000000', enumErrRef);
+      const enumRaw: Record<string, string> = {
+        dummy_first_key: '1',
+      };
+      let failDoneRead = false;
+      const enumStorage: StorageLike = {
+        getItem: (k) => {
+          if (failDoneRead && k === enumDoneKey) {
+            throw new Error('ReadError: transient doneKey failure');
+          }
+          return k in enumRaw ? enumRaw[k]! : null;
+        },
+        setItem: (k, v) => {
+          if (k !== enumDoneKey) {
+            throw new Error('QuotaExceededError');
+          }
+          enumRaw[k] = v;
+        },
+        get length() {
+          return Object.keys(enumRaw).length;
+        },
+        key: (i) => {
+          if (failDoneRead && mode === 'sparse-null' && i === 1) {
+            return null;
+          }
+          if (failDoneRead && mode === 'shrink-mid-scan' && i === 0 && 'dummy_first_key' in enumRaw) {
+            const k0 = Object.keys(enumRaw)[0] ?? null;
+            delete enumRaw.dummy_first_key;
+            return k0;
+          }
+          return Object.keys(enumRaw)[i] ?? null;
+        },
+      };
+      savePlanToStorage(enumStorage, {
+        ...doneA,
+        probeReference: enumErrRef,
+        remainderCompletedAt: '2026-12-07T11:04:00.000Z',
+      });
+      failDoneRead = true;
+      savePlanToStorage(enumStorage, {
+        ...doneA,
+        probeReference: enumErrRef,
+        remainderCompletedAt: '2026-12-07T11:08:00.000Z',
+      });
+      failDoneRead = false;
+      expect(loadCompletedPlanByRef(enumStorage, enumErrRef)?.remainderCompletedAt).toBe(
+        '2026-12-07T11:04:00.000Z',
+      );
+    }
   });
 });
