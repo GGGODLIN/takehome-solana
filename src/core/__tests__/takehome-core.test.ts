@@ -3847,6 +3847,7 @@ describe('TakeHome R4 regression suite — plan storage, quote matching, shared 
       return (
         stack.includes(writerFnName) &&
         !stack.includes('hasRawCompletionOnDisk') &&
+        !stack.includes('inspectRawCompletionPresence') &&
         !stack.includes('hasPreAmbCompletionEvidence') &&
         !stack.includes('resolveCanonicalCompletionForRef') &&
         !stack.includes('readAllPerFlowRecordsForRefInSlot') &&
@@ -4214,5 +4215,247 @@ describe('TakeHome R4 regression suite — plan storage, quote matching, shared 
     throwOnPhantomAmb = false;
     expect(getCompletedFlowTimestamp(phantomRepairStorage, phantomRepairRef)).toBeNull();
     expect(loadPlanForSlot(phantomRepairStorage, swapRoute.routeKey, '3000000000')?.probeStatus).toBe('AMBIGUOUS');
+
+    // 16a. R31 Medium #1: (i) Sole `flowKey` throws on the FIRST TWO reads inside `finalizeCompletionTerminalOrder`
+    // and recovers on read #3, AND (ii) `savePlanToStorage(..., ambPlan)` runs while `flowKey` is continuously
+    // unreadable alongside non-phantom `markerKey === 'COMPLETED'` -> BOTH MUST preserve `COMPLETED`!
+    const twoFailRef = '5ZWj7a1f8tWkjBESHKgrLmXshuXxqeY9SYcfbshpAqP2';
+    const twoFailFlowKey = `takehome_completed_flow_v1:${twoFailRef}`;
+    const twoFailAmbKey = `takehome_fact_ambiguous_v1:${twoFailRef}`;
+    const twoFailMarkerKey = `takehome_first_terminal_v1:${twoFailRef}`;
+    const twoFailRaw: Record<string, string> = {
+      [twoFailFlowKey]: '2026-12-07T11:08:00.000Z',
+      [twoFailMarkerKey]: 'COMPLETED',
+      [twoFailAmbKey]: JSON.stringify({
+        checkedAt: '2026-12-07T11:09:00.000Z',
+        detail: 'Losing ambiguous after COMPLETED marker',
+      }),
+    };
+    let finalizerFlowReads16a = 0;
+    const twoFailStorage: StorageLike = {
+      getItem: (k) => {
+        if (k === twoFailFlowKey && (new Error().stack ?? '').includes('finalizeCompletionTerminalOrder')) {
+          finalizerFlowReads16a += 1;
+          if (finalizerFlowReads16a <= 2) {
+            throw new Error('ReadError: flowKey fails first 2 reads in finalizer then recovers');
+          }
+        }
+        return k in twoFailRaw ? twoFailRaw[k]! : null;
+      },
+      setItem: (k, v) => {
+        if (k !== twoFailFlowKey && k !== twoFailMarkerKey) {
+          throw new Error('QuotaExceededError');
+        }
+        twoFailRaw[k] = v;
+      },
+      get length() {
+        return Object.keys(twoFailRaw).length;
+      },
+      key: (i) => Object.keys(twoFailRaw)[i] ?? null,
+    };
+    savePlanToStorage(twoFailStorage, { ...doneA, probeReference: twoFailRef });
+    expect(twoFailRaw[twoFailMarkerKey]).toBe('COMPLETED');
+    expect(getCompletedFlowTimestamp(twoFailStorage, twoFailRef)).toBe('2026-12-07T11:08:00.000Z');
+
+    const ambDuringOutageRef = '5ZWj7a1f8tWkjBESHKgrLmXshuXxqeY9SYcfbshpAqP3';
+    const ambOutageFlowKey = `takehome_completed_flow_v1:${ambDuringOutageRef}`;
+    const ambOutageMarkerKey = `takehome_first_terminal_v1:${ambDuringOutageRef}`;
+    const ambOutageRaw: Record<string, string> = {
+      [ambOutageFlowKey]: '2026-12-07T11:08:00.000Z',
+      [ambOutageMarkerKey]: 'COMPLETED',
+    };
+    let blockFlowKeyDuringAmbSave = true;
+    const ambOutageStorage: StorageLike = {
+      getItem: (k) => {
+        if (blockFlowKeyDuringAmbSave && k === ambOutageFlowKey) {
+          throw new Error('ReadError: flowKey continuously unreadable during AMBIGUOUS save');
+        }
+        return k in ambOutageRaw ? ambOutageRaw[k]! : null;
+      },
+      setItem: (k, v) => {
+        ambOutageRaw[k] = v;
+      },
+      get length() {
+        return Object.keys(ambOutageRaw).length;
+      },
+      key: (i) => Object.keys(ambOutageRaw)[i] ?? null,
+    };
+    savePlanToStorage(
+      ambOutageStorage,
+      applyOnChainProbeResult(
+        { ...baseA, probeReference: ambDuringOutageRef, swapCompleted: true },
+        {
+          status: 'AMBIGUOUS',
+          signature: null,
+          slot: null,
+          detail: 'Late AMBIGUOUS while winning flowKey is temporarily unreadable',
+          checkedAt: '2026-12-07T11:10:00.000Z',
+        },
+      ),
+    );
+    expect(ambOutageRaw[ambOutageMarkerKey]).toBe('COMPLETED');
+    blockFlowKeyDuringAmbSave = false;
+    expect(getCompletedFlowTimestamp(ambOutageStorage, ambDuringOutageRef)).toBe('2026-12-07T11:08:00.000Z');
+    expect(
+      loadPlanForReference(
+        ambOutageStorage,
+        swapRoute.routeKey,
+        '3000000000',
+        ambDuringOutageRef,
+        undefined,
+        { ...baseA, probeReference: ambDuringOutageRef },
+      )?.probeStatus,
+    ).toBe('CREDIT_USER_ATTESTED');
+
+    // 16b. R31 Medium #2: While `ambKey` is unreadable (without any pre-ambiguous `'t'` seal), BOTH `loadPlanForSlot`
+    // AND `loadPlanForReference` MUST fail closed to `AMBIGUOUS` even when an unsealed late `done_plan_v6` exists in
+    // the slot (whether `markerKey` is `'AMBIGUOUS_PENDING'` OR a phantom `'COMPLETED'` marker remains on disk)!
+    for (const markerMode of ['ambiguous-pending', 'phantom-completed'] as const) {
+      const unreadAmbRef =
+        markerMode === 'ambiguous-pending'
+          ? '5ZWj7a1f8tWkjBESHKgrLmXshuXxqeY9SYcfbshpAqP4'
+          : '5ZWj7a1f8tWkjBESHKgrLmXshuXxqeY9SYcfbshpAqP5';
+      const unreadDoneSlotKey = buildDonePlanSlotKey(swapRoute.routeKey, '3000000000', unreadAmbRef);
+      const unreadAmbKey = `takehome_fact_ambiguous_v1:${unreadAmbRef}`;
+      const unreadMarkerKey = `takehome_first_terminal_v1:${unreadAmbRef}`;
+      const unreadRaw: Record<string, string> = {
+        [`takehome_active_ref_v1:${slotKey}`]: unreadAmbRef,
+        [unreadDoneSlotKey]: JSON.stringify({
+          ...doneA,
+          probeReference: unreadAmbRef,
+          remainderCompletedAt: '2026-12-07T11:08:00.000Z',
+        }),
+        [unreadMarkerKey]: markerMode === 'ambiguous-pending' ? 'AMBIGUOUS_PENDING' : 'COMPLETED',
+        [unreadAmbKey]: JSON.stringify({
+          checkedAt: '2026-12-07T11:07:00.000Z',
+          detail: 'Persisted AMBIGUOUS temporarily unreadable during slot/ref read',
+          hadPhantomCompletedMarker: true,
+        }),
+      };
+      let failAmbRead = true;
+      const unreadStorage: StorageLike = {
+        getItem: (k) => {
+          if (failAmbRead && k === unreadAmbKey) {
+            throw new Error('ReadError: transient ambKey read failure during slot/ref load');
+          }
+          return k in unreadRaw ? unreadRaw[k]! : null;
+        },
+        setItem: (k, v) => {
+          unreadRaw[k] = v;
+        },
+        get length() {
+          return Object.keys(unreadRaw).length;
+        },
+        key: (i) => Object.keys(unreadRaw)[i] ?? null,
+      };
+      expect(getCompletedFlowTimestamp(unreadStorage, unreadAmbRef)).toBeNull();
+      expect(loadCompletedPlanByRef(unreadStorage, unreadAmbRef)).toBeNull();
+      expect(loadCompletedFlowsFromStorage(unreadStorage)[unreadAmbRef]).toBeUndefined();
+      const slotLoadedDuringOutage = loadPlanForSlot(unreadStorage, swapRoute.routeKey, '3000000000');
+      expect(slotLoadedDuringOutage?.probeStatus).toBe('AMBIGUOUS');
+      expect(slotLoadedDuringOutage?.remainderCompletedAt).toBeNull();
+      const refLoadedDuringOutage = loadPlanForReference(
+        unreadStorage,
+        swapRoute.routeKey,
+        '3000000000',
+        unreadAmbRef,
+        { [unreadAmbRef]: '2026-12-07T11:08:00.000Z' },
+      );
+      expect(refLoadedDuringOutage?.probeStatus).toBe('AMBIGUOUS');
+      expect(refLoadedDuringOutage?.remainderCompletedAt).toBeNull();
+      failAmbRead = false;
+      expect(loadPlanForSlot(unreadStorage, swapRoute.routeKey, '3000000000')?.probeStatus).toBe('AMBIGUOUS');
+    }
+
+    // 16c. R31 Medium #3: Write-once `ambKey` MUST NEVER overwrite an existing (temporarily unreadable) `ambKey`
+    // carrying `hadPhantomCompletedMarker: true` when a late unsealed completion arrives while `markerKey` also throws!
+    const keepWitnessRef = '5ZWj7a1f8tWkjBESHKgrLmXshuXxqeY9SYcfbshpAqP6';
+    const keepWitnessFlowKey = `takehome_completed_flow_v1:${keepWitnessRef}`;
+    const keepWitnessAmbKey = `takehome_fact_ambiguous_v1:${keepWitnessRef}`;
+    const keepWitnessMarkerKey = `takehome_first_terminal_v1:${keepWitnessRef}`;
+    const originalWitnessJson = JSON.stringify({
+      checkedAt: '2026-12-07T11:07:00.000Z',
+      detail: 'Original ambiguous witness with phantom marker flag',
+      hadPhantomCompletedMarker: true,
+    });
+    const keepWitnessRaw: Record<string, string> = {
+      [keepWitnessMarkerKey]: 'COMPLETED',
+      [keepWitnessAmbKey]: originalWitnessJson,
+    };
+    let failWitnessReads = true;
+    let injectedLateOnMarkerRead = false;
+    const keepWitnessStorage: StorageLike = {
+      getItem: (k) => {
+        if (failWitnessReads && k === keepWitnessAmbKey) {
+          throw new Error('ReadError: ambKey temporarily unreadable');
+        }
+        if (failWitnessReads && k === keepWitnessMarkerKey) {
+          if (!injectedLateOnMarkerRead) {
+            injectedLateOnMarkerRead = true;
+            keepWitnessRaw[keepWitnessFlowKey] = '2026-12-07T11:08:00.000Z';
+          }
+          throw new Error('ReadError: markerKey temporarily unreadable');
+        }
+        return k in keepWitnessRaw ? keepWitnessRaw[k]! : null;
+      },
+      setItem: (k, v) => {
+        keepWitnessRaw[k] = v;
+      },
+      get length() {
+        return Object.keys(keepWitnessRaw).length;
+      },
+      key: (i) => Object.keys(keepWitnessRaw)[i] ?? null,
+    };
+    savePlanToStorage(
+      keepWitnessStorage,
+      applyOnChainProbeResult(
+        { ...baseA, probeReference: keepWitnessRef, swapCompleted: true },
+        {
+          status: 'AMBIGUOUS',
+          signature: null,
+          slot: null,
+          detail: 'Second ambiguous save during outage must not clobber witness',
+          checkedAt: '2026-12-07T11:12:00.000Z',
+        },
+      ),
+    );
+    expect(keepWitnessRaw[keepWitnessAmbKey]).toBe(originalWitnessJson);
+    failWitnessReads = false;
+    expect(getCompletedFlowTimestamp(keepWitnessStorage, keepWitnessRef)).toBeNull();
+    const recoveredWitnessPlan = loadPlanForSlot(keepWitnessStorage, swapRoute.routeKey, '3000000000');
+    expect(recoveredWitnessPlan?.probeStatus).toBe('AMBIGUOUS');
+    expect(recoveredWitnessPlan?.probeCheckedAt).toBe('2026-12-07T11:07:00.000Z');
+    expect(recoveredWitnessPlan?.probeDetail).toBe('Original ambiguous witness with phantom marker flag');
+
+    // 16d. R31 Low #4: When an authoritative winning `ambKey` and a late unsealed completion already exist on disk,
+    // saving a subsequent `AMBIGUOUS` update MUST return the persisted authoritative `checkedAt` and `detail`!
+    const authDetailRef = '5ZWj7a1f8tWkjBESHKgrLmXshuXxqeY9SYcfbshpAqP7';
+    const authDetailStorage = createMemoryStorage({
+      [`takehome_fact_ambiguous_v1:${authDetailRef}`]: JSON.stringify({
+        checkedAt: '2026-12-07T11:02:00.000Z',
+        detail: 'First persisted ambiguous detail',
+      }),
+      [`takehome_first_terminal_v1:${authDetailRef}`]: 'AMBIGUOUS',
+      [`takehome_completed_flow_v1:${authDetailRef}`]: '2026-12-07T11:08:00.000Z',
+    });
+    const returnedAmbPlan = savePlanToStorage(
+      authDetailStorage,
+      applyOnChainProbeResult(
+        { ...baseA, probeReference: authDetailRef, swapCompleted: true },
+        {
+          status: 'AMBIGUOUS',
+          signature: null,
+          slot: null,
+          detail: 'Later transient ambiguous detail',
+          checkedAt: '2026-12-07T11:15:00.000Z',
+        },
+      ),
+    );
+    const reloadedAmbPlan = loadPlanForSlot(authDetailStorage, swapRoute.routeKey, '3000000000');
+    expect(returnedAmbPlan.probeStatus).toBe('AMBIGUOUS');
+    expect(returnedAmbPlan.probeCheckedAt).toBe('2026-12-07T11:02:00.000Z');
+    expect(returnedAmbPlan.probeDetail).toBe('First persisted ambiguous detail');
+    expect(reloadedAmbPlan?.probeCheckedAt).toBe(returnedAmbPlan.probeCheckedAt);
+    expect(reloadedAmbPlan?.probeDetail).toBe(returnedAmbPlan.probeDetail);
   });
 });
