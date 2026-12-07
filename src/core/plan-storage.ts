@@ -27,6 +27,8 @@ export const FACT_ATTESTED_KEY_PREFIX = 'takehome_fact_attested_v1:';
 export const FACT_DONE_TS_KEY_PREFIX = 'takehome_fact_done_ts_v1:';
 export const FACT_REMSIG_KEY_PREFIX = 'takehome_fact_remsig_v1:';
 export const FACT_AMBIGUOUS_KEY_PREFIX = 'takehome_fact_ambiguous_v1:';
+export const FACT_AMBIGUOUS_SLOT_KEY_PREFIX = 'takehome_fact_amb_slot_v1:';
+export const FACT_AMBIGUOUS_ITEM_KEY_PREFIX = 'takehome_fact_amb_item_v1:';
 export const FIRST_TERMINAL_KEY_PREFIX = 'takehome_first_terminal_v1:';
 
 const HEX_DIGITS = '0123456789abcdef';
@@ -35,10 +37,14 @@ const BIRTH_TRIE_HEX_LEN = 16; // 48-bit bornMs + 16-bit persisted slot seq (mul
 const LEGACY_R20_BIRTH_TRIE_HEX_LEN = 18; // R20 `d465e26` backward-compatible 18-hex birth leaf reader
 const DONE_TS_SEALED_FIRST_SUFFIX = '|FIRST';
 const LEGACY_SHARD_COUNT = 16;
+const AMB_EVENT_SLOT_COUNT = 4;
 const MAX_TRACKED_TRIE_SCOPES = 512;
 
 const ADAPTER_KNOWN_SLOT_KEYS = new WeakMap<StorageLike, Set<string>>();
 const SYNTHESIZED_ATTESTATION_PLANS = new WeakSet<SafeCashoutPlan>();
+const SYNTHESIZED_UNREADABLE_AMB_ORIGINALS = new WeakMap<SafeCashoutPlan, SafeCashoutPlan>();
+const KNOWN_AMB_ITEM_SUFFIXES_BY_REF = new Map<string, Set<string>>();
+let localAmbCommitSeq = 0;
 /**
  * Bounded hint table of leaf key names (`<scopePrefix>:L:<hex>`) written in this runtime.
  * Every read verifies `storage.getItem(leafKey) !== null` on the target `StorageLike` instance,
@@ -595,6 +601,15 @@ function readLatestReadableFlowFromBirthTrie(
     return shouldFlowTakeActivePointer(storage, cand18[0]!, ref16, cand16[0]!) ? cand18 : cand16;
   }
   return cand16 ?? cand18;
+}
+
+function computeFnv32Hex8(input: string): string {
+  let h = 0x811c9dc5;
+  for (let i = 0; i < input.length; i += 1) {
+    h ^= input.charCodeAt(i);
+    h = Math.imul(h, 0x01000193);
+  }
+  return (h >>> 0).toString(16).padStart(8, '0');
 }
 
 function computeLegacyR20RefTieByteHex(probeReference: string): string {
@@ -1165,6 +1180,10 @@ type AmbiguousInspection =
 
 const SYNTHESIZED_UNREADABLE_AMB_FACTS = new WeakSet<AmbiguousFact>();
 
+export function isTemporaryUnreadableAmbiguousLock(plan: SafeCashoutPlan | null): boolean {
+  return Boolean(plan && SYNTHESIZED_UNREADABLE_AMB_ORIGINALS.has(plan));
+}
+
 function createSynthesizedUnreadableAmbFact(): AmbiguousFact {
   const fact: AmbiguousFact = {
     checkedAt: '1970-01-01T00:00:00.000Z',
@@ -1174,32 +1193,198 @@ function createSynthesizedUnreadableAmbFact(): AmbiguousFact {
   return fact;
 }
 
+function rememberKnownAmbItemSuffix(probeReference: string, suffix: string): void {
+  let set = KNOWN_AMB_ITEM_SUFFIXES_BY_REF.get(probeReference);
+  if (!set) {
+    if (KNOWN_AMB_ITEM_SUFFIXES_BY_REF.size >= MAX_TRACKED_TRIE_SCOPES) {
+      const oldest = KNOWN_AMB_ITEM_SUFFIXES_BY_REF.keys().next().value;
+      if (oldest !== undefined) KNOWN_AMB_ITEM_SUFFIXES_BY_REF.delete(oldest);
+    }
+    set = new Set<string>();
+    KNOWN_AMB_ITEM_SUFFIXES_BY_REF.set(probeReference, set);
+  }
+  set.add(suffix);
+}
+
+function parsePersistedAmbiguousRaw(raw: string | null): AmbiguousFact | null {
+  if (!raw) return null;
+  try {
+    const parsed = ambiguousFactSchema.safeParse(JSON.parse(raw));
+    return parsed.success ? parsed.data : null;
+  } catch {
+    return null;
+  }
+}
+
 /**
- * Positively confirms that `ambKey` is genuinely absent (never treating a `getItem(ambKey)` read error
- * as absence unless complete enumeration proves `ambKey` is not stored).
+ * Reads immutable per-event ambiguous witnesses (`amb_item` + `amb_slot:0..3`) for `probeReference`:
+ * - Ordered strictly by commit sequence so an interleaved writer committing first ALWAYS retains
+ *   precedence even if an outer writer later calls `setItem(ambKey)` after its own `getItem` check.
+ * - Flags `hasAnyEventOrUnreadable` whenever any witness exists or fails `getItem` without confirmed absence.
+ */
+function inspectPersistedAmbEvents(
+  storage: StorageLike,
+  probeReference: string,
+  allowKeyEnumScan = false,
+): {
+  earliestFact: AmbiguousFact | null;
+  hasAnyEventOrUnreadable: boolean;
+  hasUnreadableOrCorrupt: boolean;
+  anyHadPhantom: boolean;
+  maxSeq: number;
+} {
+  let earliestItemFact: AmbiguousFact | null = null;
+  let earliestSlotFact: AmbiguousFact | null = null;
+  let hasAnyEventOrUnreadable = false;
+  let hasUnreadableOrCorrupt = false;
+  let anyHadPhantom = false;
+  let maxSeq = 0;
+
+  for (let s = 0; s < AMB_EVENT_SLOT_COUNT; s += 1) {
+    const slotKey = `${FACT_AMBIGUOUS_SLOT_KEY_PREFIX}${probeReference}:${s}`;
+    const r = tryStorageGetItem(storage, slotKey);
+    if (!r.ok) {
+      if (!canConfirmKeyAbsentWithoutGetItem(storage, slotKey)) {
+        hasAnyEventOrUnreadable = true;
+        hasUnreadableOrCorrupt = true;
+      }
+      continue;
+    }
+    if (r.value === null) continue;
+    hasAnyEventOrUnreadable = true;
+    if (s + 1 > maxSeq) maxSeq = s + 1;
+    const parsed = parsePersistedAmbiguousRaw(r.value);
+    if (!parsed) {
+      hasUnreadableOrCorrupt = true;
+    } else {
+      if (parsed.hadPhantomCompletedMarker) anyHadPhantom = true;
+      if (!earliestSlotFact) earliestSlotFact = parsed;
+    }
+  }
+
+  const itemPrefix = `${FACT_AMBIGUOUS_ITEM_KEY_PREFIX}${probeReference}:`;
+  const suffixes = new Set<string>();
+  const known = KNOWN_AMB_ITEM_SUFFIXES_BY_REF.get(probeReference);
+  if (known) {
+    for (const sfx of known) suffixes.add(sfx);
+  }
+  if ((allowKeyEnumScan || hasAnyEventOrUnreadable) && typeof storage.key === 'function') {
+    try {
+      const len = storage.length;
+      if (typeof len === 'number' && Number.isInteger(len) && len >= 0) {
+        for (let i = 0; i < len; i += 1) {
+          const k = storage.key(i);
+          if (typeof k === 'string' && k.startsWith(itemPrefix)) {
+            const sfx = k.slice(itemPrefix.length);
+            if (sfx.length > 0) {
+              suffixes.add(sfx);
+              rememberKnownAmbItemSuffix(probeReference, sfx);
+            }
+          }
+        }
+      }
+    } catch {
+      // Ignore enumeration errors during auxiliary witness lookup
+    }
+  }
+
+  if (suffixes.size > 0) {
+    const sortedSuffixes = Array.from(suffixes).sort();
+    for (const sfx of sortedSuffixes) {
+      const sep = sfx.indexOf('_');
+      if (sep > 0) {
+        const parsedSeq = Number.parseInt(sfx.slice(0, sep), 10);
+        if (Number.isFinite(parsedSeq) && parsedSeq > maxSeq) maxSeq = parsedSeq;
+      }
+      const itemKey = `${itemPrefix}${sfx}`;
+      const r = tryStorageGetItem(storage, itemKey);
+      if (!r.ok) {
+        if (!canConfirmKeyAbsentWithoutGetItem(storage, itemKey)) {
+          hasAnyEventOrUnreadable = true;
+          hasUnreadableOrCorrupt = true;
+        }
+        continue;
+      }
+      if (r.value === null) continue;
+      hasAnyEventOrUnreadable = true;
+      const parsed = parsePersistedAmbiguousRaw(r.value);
+      if (!parsed) {
+        hasUnreadableOrCorrupt = true;
+      } else {
+        if (parsed.hadPhantomCompletedMarker) anyHadPhantom = true;
+        if (!earliestItemFact) earliestItemFact = parsed;
+      }
+    }
+  }
+
+  let earliestFact = earliestItemFact ?? earliestSlotFact;
+  if (earliestFact && anyHadPhantom && !earliestFact.hadPhantomCompletedMarker) {
+    earliestFact = { ...earliestFact, hadPhantomCompletedMarker: true };
+  }
+  return {
+    earliestFact,
+    hasAnyEventOrUnreadable,
+    hasUnreadableOrCorrupt,
+    anyHadPhantom,
+    maxSeq,
+  };
+}
+
+function recordImmutableAmbWitness(
+  storage: StorageLike,
+  probeReference: string,
+  serializedFact: string,
+  priorMaxSeq: number,
+): void {
+  localAmbCommitSeq = Math.max(localAmbCommitSeq, priorMaxSeq) + 1;
+  const seqTag = String(localAmbCommitSeq).padStart(8, '0');
+  const hashTag = computeFnv32Hex8(serializedFact);
+  const suffix = `${seqTag}_${hashTag}`;
+  const itemKey = `${FACT_AMBIGUOUS_ITEM_KEY_PREFIX}${probeReference}:${suffix}`;
+  rememberKnownAmbItemSuffix(probeReference, suffix);
+  try {
+    storage.setItem(itemKey, serializedFact);
+  } catch {
+    // Ignore quota error on auxiliary immutable item witness
+  }
+
+  for (let s = 0; s < AMB_EVENT_SLOT_COUNT; s += 1) {
+    const slotKey = `${FACT_AMBIGUOUS_SLOT_KEY_PREFIX}${probeReference}:${s}`;
+    const cur = tryStorageGetItem(storage, slotKey);
+    if (!cur.ok || cur.value !== null) continue;
+    try {
+      storage.setItem(slotKey, serializedFact);
+    } catch {
+      // Ignore quota error on auxiliary slot witness
+    }
+    break;
+  }
+}
+
+/**
+ * Positively confirms that `ambKey` (and any auxiliary `AMBIGUOUS` witness) is genuinely absent:
+ * - Never treats a `getItem` read error as absence unless complete enumeration proves absence.
+ * - Never treats a non-null corrupt / truncated string in `ambKey` as absence.
  */
 function isAmbiguousConfirmedAbsent(storage: StorageLike | null, probeReference: string): boolean {
   if (!storage || !probeReference) return false;
   const ambKey = `${FACT_AMBIGUOUS_KEY_PREFIX}${probeReference}`;
   const res = tryStorageGetItem(storage, ambKey);
   if (!res.ok) {
-    return canConfirmKeyAbsentWithoutGetItem(storage, ambKey);
+    if (!canConfirmKeyAbsentWithoutGetItem(storage, ambKey)) return false;
+  } else if (res.value !== null) {
+    return false;
   }
-  if (!res.value) return true;
-  try {
-    const parsed = ambiguousFactSchema.safeParse(JSON.parse(res.value));
-    return !parsed.success;
-  } catch {
-    return true;
-  }
+  const ev = inspectPersistedAmbEvents(storage, probeReference);
+  return !ev.hasAnyEventOrUnreadable;
 }
 
 /**
  * Single-pass 3-state check for raw completion evidence on disk (`'present' | 'absent' | 'unreadable'`):
- * - Memoizes every `tryStorageGetItem` within the pass so each candidate key is read AT MOST ONCE,
- *   preventing multi-pass transient read errors from folding `'unreadable'` into `'absent'`.
- * - Latches `'unreadable'` whenever any completion key fails `getItem` without confirmed absence via
- *   complete enumeration.
+ * - Memoizes every `tryStorageGetItem` within the pass so each candidate key is read AT MOST ONCE.
+ * - Wraps `storage.length` getter access strictly inside `try/catch` and inspects non-enumerable
+ *   fallback indexes (`PLAN_SLOT_INDEX_KEY` + `ADAPTER_KNOWN_SLOT_KEYS`) directly through `readKey`
+ *   without any pre-filtering `getItem` that could drop a transiently failing completion receipt.
  */
 function inspectRawCompletionPresence(
   storage: StorageLike,
@@ -1311,15 +1496,67 @@ function inspectRawCompletionPresence(
     ) {
       return 'present';
     }
+    if (hasCompletedPlanInRaw(readKey(buildPlanSlotItemKey(hintSlot.routeKey, hintSlot.inputAmountAtomic)))) {
+      return 'present';
+    }
   }
+
+  for (const legacyKey of LEGACY_STORAGE_KEYS_ASC) {
+    const legRaw = readKey(legacyKey);
+    if (!legRaw) continue;
+    try {
+      const legJson: unknown = JSON.parse(legRaw);
+      const v3 = savedPlanV3Schema.safeParse(legJson);
+      if (v3.success) {
+        if (v3.data.probeReference === probeReference && v3.data.remainderCompletedAt !== null) {
+          return 'present';
+        }
+        continue;
+      }
+      const v2 = savedPlanV2Schema.safeParse(legJson);
+      if (v2.success && v2.data.probeReference === probeReference && v2.data.remainderCompletedAt !== null) {
+        return 'present';
+      }
+    } catch {
+      // Isolate corrupt legacy JSON
+    }
+  }
+
+  for (const mapKey of [LEGACY_V3_MAP_KEY, STORAGE_MAP_KEY] as const) {
+    const rawMap = readKey(mapKey);
+    if (!rawMap) continue;
+    try {
+      const parsedObj: unknown = JSON.parse(rawMap);
+      if (parsedObj && typeof parsedObj === 'object' && !Array.isArray(parsedObj)) {
+        for (const val of Object.values(parsedObj as Record<string, unknown>)) {
+          const parsed = savedPlanV3Schema.safeParse(val);
+          if (parsed.success && parsed.data.probeReference === probeReference && parsed.data.remainderCompletedAt !== null) {
+            return 'present';
+          }
+        }
+      }
+    } catch {
+      // Isolate corrupt legacy map JSON
+    }
+  }
+
+  const isMatchingSlotCompletionKey = (itemKey: string, refSuffix: string): boolean => {
+    if (itemKey.startsWith(DONE_PLAN_SLOT_KEY_PREFIX)) {
+      return itemKey.endsWith(refSuffix);
+    }
+    if (itemKey.startsWith(PLAN_SLOT_KEY_PREFIX)) {
+      return itemKey.endsWith(refSuffix) || !itemKey.includes('::', PLAN_SLOT_KEY_PREFIX.length + 1);
+    }
+    return false;
+  };
 
   if (includeOrphanLeafScan || !hintSlot) {
     const refSuffix = `::${probeReference}`;
     const donePrefix = `${FACT_DONE_TS_KEY_PREFIX}${probeReference}:`;
-    if (typeof storage.length === 'number' && typeof storage.key === 'function') {
+    if (typeof storage.key === 'function') {
       try {
         const len = storage.length;
-        if (!Number.isInteger(len) || len < 0) {
+        if (typeof len !== 'number' || !Number.isInteger(len) || len < 0) {
           sawUnreadable = true;
         } else {
           const seenEnumKeys = new Set<string>();
@@ -1344,12 +1581,20 @@ function inspectRawCompletionPresence(
                 }
               }
             }
-            if (
-              (k.startsWith(DONE_PLAN_SLOT_KEY_PREFIX) || k.startsWith(PLAN_SLOT_KEY_PREFIX)) &&
-              k.endsWith(refSuffix)
-            ) {
+            if (isMatchingSlotCompletionKey(k, refSuffix)) {
               if (hasCompletedPlanInRaw(readKey(k))) {
                 return 'present';
+              }
+            } else if (k.startsWith(ACTIVE_FLOW_REF_KEY_PREFIX)) {
+              const slotKey = k.slice(ACTIVE_FLOW_REF_KEY_PREFIX.length);
+              const ref = readKey(k);
+              if (slotKey && ref === probeReference) {
+                if (hasCompletedPlanInRaw(readKey(`${DONE_PLAN_SLOT_KEY_PREFIX}${slotKey}::${probeReference}`))) {
+                  return 'present';
+                }
+                if (hasCompletedPlanInRaw(readKey(`${PLAN_SLOT_KEY_PREFIX}${slotKey}::${probeReference}`))) {
+                  return 'present';
+                }
               }
             }
           }
@@ -1360,13 +1605,34 @@ function inspectRawCompletionPresence(
       } catch {
         sawUnreadable = true;
       }
-    } else if (!hintSlot) {
-      for (const itemKey of collectSlotItemKeysForFullScan(storage)) {
-        if (
-          (itemKey.startsWith(DONE_PLAN_SLOT_KEY_PREFIX) || itemKey.startsWith(PLAN_SLOT_KEY_PREFIX)) &&
-          itemKey.endsWith(refSuffix)
-        ) {
-          if (hasCompletedPlanInRaw(readKey(itemKey))) {
+    }
+
+    const rawIndex = readKey(PLAN_SLOT_INDEX_KEY);
+    if (rawIndex) {
+      try {
+        const parsed: unknown = JSON.parse(rawIndex);
+        if (Array.isArray(parsed)) {
+          for (const entry of parsed) {
+            if (typeof entry === 'string' && entry.length > 0) {
+              const normKey = normalizeFallbackIndexEntry(entry);
+              if (isMatchingSlotCompletionKey(normKey, refSuffix)) {
+                if (hasCompletedPlanInRaw(readKey(normKey))) {
+                  return 'present';
+                }
+              }
+            }
+          }
+        }
+      } catch {
+        // Isolate corrupt slot index JSON
+      }
+    }
+
+    const tracked = ADAPTER_KNOWN_SLOT_KEYS.get(storage);
+    if (tracked) {
+      for (const trackedKey of tracked) {
+        if (isMatchingSlotCompletionKey(trackedKey, refSuffix)) {
+          if (hasCompletedPlanInRaw(readKey(trackedKey))) {
             return 'present';
           }
         }
@@ -1378,11 +1644,9 @@ function inspectRawCompletionPresence(
 }
 
 /**
- * Single-read atomic inspection of `ambKey` and terminal precedence:
- * - Reads `ambKey` AT MOST ONCE and reuses the parsed `AmbiguousFact` directly.
- * - When `ambKey` is unreadable (cannot be confirmed absent), ONLY honors completion if a pre-ambiguous
- *   `'t'` witness seal (`hasPreAmbCompletionEvidence`) exists — never trusting an unsealed late completion
- *   or a possibly-phantom `'COMPLETED'` terminal marker while `ambKey` cannot be read.
+ * Single-read atomic inspection of `ambKey` (merged with immutable per-event witnesses) and terminal precedence:
+ * - Treats both throwing `ambKey` reads (when not confirmed absent) AND non-null corrupt/truncated `ambKey`
+ *   payloads as `'unreadable'` (unless a pre-ambiguous `'t'` completion seal exists).
  */
 function inspectAmbiguousState(
   storage: StorageLike | null,
@@ -1393,23 +1657,33 @@ function inspectAmbiguousState(
   if (!storage || !probeReference) return { status: 'absent' };
   const ambKey = `${FACT_AMBIGUOUS_KEY_PREFIX}${probeReference}`;
   const res = tryStorageGetItem(storage, ambKey);
-  if (!res.ok) {
-    if (canConfirmKeyAbsentWithoutGetItem(storage, ambKey)) {
-      return { status: 'absent' };
-    }
+  const ev = inspectPersistedAmbEvents(storage, probeReference, !res.ok || res.value !== null);
+
+  const primaryUnreadable = !res.ok && !canConfirmKeyAbsentWithoutGetItem(storage, ambKey);
+  const primaryFact = res.ok ? parsePersistedAmbiguousRaw(res.value) : null;
+  const primaryCorrupt = res.ok && res.value !== null && primaryFact === null;
+
+  const anyPhantom = ev.anyHadPhantom || Boolean(primaryFact?.hadPhantomCompletedMarker);
+  let fact: AmbiguousFact | null = ev.earliestFact ?? primaryFact;
+  if (fact && anyPhantom && !fact.hadPhantomCompletedMarker) {
+    fact = { ...fact, hadPhantomCompletedMarker: true };
+  }
+
+  if (
+    !fact &&
+    (primaryUnreadable || primaryCorrupt || ev.hasAnyEventOrUnreadable || ev.hasUnreadableOrCorrupt)
+  ) {
     return hasPreAmbCompletionEvidence(storage, probeReference, hintSlot)
       ? { status: 'unreadable_completed_wins' }
       : { status: 'unreadable' };
   }
-  if (!res.value) return { status: 'absent' };
-  let fact: AmbiguousFact | null = null;
-  try {
-    const parsed = ambiguousFactSchema.safeParse(JSON.parse(res.value));
-    if (parsed.success) fact = parsed.data;
-  } catch {
-    fact = null;
-  }
   if (!fact) return { status: 'absent' };
+
+  if ((primaryUnreadable || primaryCorrupt || ev.hasUnreadableOrCorrupt) && !fact.hadPhantomCompletedMarker) {
+    return hasPreAmbCompletionEvidence(storage, probeReference, hintSlot)
+      ? { status: 'unreadable_completed_wins' }
+      : { status: 'unreadable' };
+  }
 
   const donePresence = knownDonePresence ?? inspectRawCompletionPresence(storage, probeReference, hintSlot, true);
   if (donePresence === 'absent') {
@@ -1444,21 +1718,12 @@ function readWinningAmbiguousFact(
   return null;
 }
 
-function parsePersistedAmbiguousRaw(raw: string | null): AmbiguousFact | null {
-  if (!raw) return null;
-  try {
-    const parsed = ambiguousFactSchema.safeParse(JSON.parse(raw));
-    return parsed.success ? parsed.data : null;
-  } catch {
-    return null;
-  }
-}
-
 /**
- * Commits `AMBIGUOUS` (write-once on `ambKey`!) unless durable completion data ALREADY landed before `ambKey`:
- * - NEVER overwrites an existing `ambKey` (readable or temporarily unreadable), preserving any persisted
- *   `hadPhantomCompletedMarker: true` witness and returning the authoritative persisted `AmbiguousFact`.
- * - NEVER overwrites a non-phantom `'COMPLETED'` terminal marker when completion keys are `'unreadable'`.
+ * Commits `AMBIGUOUS` (strictly write-once across readable, unreadable, corrupt, and interleaved `ambKey`!)
+ * unless durable completion data ALREADY landed before `ambKey`:
+ * - NEVER overwrites an existing `ambKey` (even if truncated/corrupt JSON or temporarily unreadable).
+ * - Persists disjoint sequence-ordered immutable witnesses (`amb_item` + `amb_slot`) right after a first
+ *   commit so an interleaved writer can NEVER overwrite the first committer's `checkedAt`/`detail`.
  */
 function tryCommitAmbiguousFact(
   storage: StorageLike,
@@ -1469,11 +1734,41 @@ function tryCommitAmbiguousFact(
   const ambKey = `${FACT_AMBIGUOUS_KEY_PREFIX}${probeReference}`;
   const markerKey = `${FIRST_TERMINAL_KEY_PREFIX}${probeReference}`;
 
+  const resolveLatestPersistedOrSynthAmbFact = (): AmbiguousFact => {
+    const evNow = inspectPersistedAmbEvents(storage, probeReference, true);
+    if (evNow.earliestFact) return evNow.earliestFact;
+    const ambNow = tryStorageGetItem(storage, ambKey);
+    if (ambNow.ok) {
+      const parsedNow = parsePersistedAmbiguousRaw(ambNow.value);
+      if (parsedNow) return parsedNow;
+    }
+    return createSynthesizedUnreadableAmbFact();
+  };
+
   const existingAmbRead = tryStorageGetItem(storage, ambKey);
-  const ambAlreadyExistsUnreadable =
-    !existingAmbRead.ok && !canConfirmKeyAbsentWithoutGetItem(storage, ambKey);
-  const existingAmbFact = existingAmbRead.ok ? parsePersistedAmbiguousRaw(existingAmbRead.value) : null;
-  const canWriteNewAmbKey = !ambAlreadyExistsUnreadable && existingAmbFact === null;
+  const existingEvents = inspectPersistedAmbEvents(storage, probeReference, true);
+  const primaryUnreadable = !existingAmbRead.ok && !canConfirmKeyAbsentWithoutGetItem(storage, ambKey);
+  const primaryFact = existingAmbRead.ok ? parsePersistedAmbiguousRaw(existingAmbRead.value) : null;
+  const primaryCorrupt = existingAmbRead.ok && existingAmbRead.value !== null && primaryFact === null;
+
+  const mergedPhantom = existingEvents.anyHadPhantom || Boolean(primaryFact?.hadPhantomCompletedMarker);
+  let existingAmbFact: AmbiguousFact | null = existingEvents.earliestFact ?? primaryFact;
+  if (existingAmbFact && mergedPhantom && !existingAmbFact.hadPhantomCompletedMarker) {
+    existingAmbFact = { ...existingAmbFact, hadPhantomCompletedMarker: true };
+  }
+  const hasAnyUnreadableAmb =
+    primaryUnreadable || primaryCorrupt || existingEvents.hasUnreadableOrCorrupt ||
+    (existingEvents.hasAnyEventOrUnreadable && existingAmbFact === null);
+  if (hasAnyUnreadableAmb && existingAmbFact && !existingAmbFact.hadPhantomCompletedMarker) {
+    existingAmbFact = null;
+  }
+  const ambAlreadyExistsUnreadable = hasAnyUnreadableAmb && existingAmbFact === null;
+  const canWriteNewAmbKey =
+    !ambAlreadyExistsUnreadable &&
+    existingAmbFact === null &&
+    !existingEvents.hasAnyEventOrUnreadable &&
+    existingAmbRead.ok &&
+    existingAmbRead.value === null;
 
   const initialMarkerRead = tryStorageGetItem(storage, markerKey);
   const initialMarkerPossiblyCompleted =
@@ -1486,7 +1781,7 @@ function tryCommitAmbiguousFact(
     if (ambAlreadyExistsUnreadable) {
       return hasPreAmbCompletionEvidence(storage, probeReference, hintSlot)
         ? { won: false, fact: null }
-        : { won: true, fact };
+        : { won: true, fact: resolveLatestPersistedOrSynthAmbFact() };
     }
     if (existingAmbFact !== null) {
       const existingState = inspectAmbiguousState(storage, probeReference, hintSlot, 'present');
@@ -1526,7 +1821,7 @@ function tryCommitAmbiguousFact(
     if (preAmb.status === 'ambiguous_wins') {
       return { won: true, fact: preAmb.fact };
     }
-    return { won: true, fact };
+    return { won: true, fact: resolveLatestPersistedOrSynthAmbFact() };
   }
 
   if (initDonePresence === 'unreadable') {
@@ -1534,7 +1829,7 @@ function tryCommitAmbiguousFact(
       return { won: false, fact: null };
     }
     if (ambAlreadyExistsUnreadable) {
-      return { won: true, fact };
+      return { won: true, fact: resolveLatestPersistedOrSynthAmbFact() };
     }
     if (existingAmbFact !== null) {
       if (!existingAmbFact.hadPhantomCompletedMarker) {
@@ -1587,7 +1882,7 @@ function tryCommitAmbiguousFact(
         return { won: true, fact: recheckAmb.fact };
       }
       if (recheckAmb.status === 'unreadable') {
-        return { won: true, fact };
+        return { won: true, fact: resolveLatestPersistedOrSynthAmbFact() };
       }
       markerStillPhantom = true;
     } else if (recheckDone === 'unreadable') {
@@ -1598,32 +1893,85 @@ function tryCommitAmbiguousFact(
     }
   }
 
-  let authoritativeFact: AmbiguousFact = existingAmbFact ?? fact;
+  let authoritativeFact: AmbiguousFact = existingAmbFact ?? (ambAlreadyExistsUnreadable ? resolveLatestPersistedOrSynthAmbFact() : fact);
   let ambDurable = !canWriteNewAmbKey;
 
   if (canWriteNewAmbKey) {
-    const preWriteAmb = tryStorageGetItem(storage, ambKey);
-    const preWriteUnreadable = !preWriteAmb.ok && !canConfirmKeyAbsentWithoutGetItem(storage, ambKey);
-    const preWriteExisting = preWriteAmb.ok ? parsePersistedAmbiguousRaw(preWriteAmb.value) : null;
-    if (preWriteUnreadable) {
+    let abortedToExisting: AmbiguousFact | null = null;
+    let abortedUnreadable = false;
+    let readyToWrite = false;
+    let observedMaxSeq = existingEvents.maxSeq;
+
+    for (let spin = 0; spin < 8; spin += 1) {
+      const ev1 = inspectPersistedAmbEvents(storage, probeReference, true);
+      if (ev1.maxSeq > observedMaxSeq) observedMaxSeq = ev1.maxSeq;
+      const pre1 = tryStorageGetItem(storage, ambKey);
+      const pre1Unreadable = !pre1.ok && !canConfirmKeyAbsentWithoutGetItem(storage, ambKey);
+      const pre1Parsed = pre1.ok ? parsePersistedAmbiguousRaw(pre1.value) : null;
+      const pre1Corrupt = pre1.ok && pre1.value !== null && pre1Parsed === null;
+      if (pre1Unreadable || pre1Corrupt || ev1.hasUnreadableOrCorrupt || (ev1.hasAnyEventOrUnreadable && !ev1.earliestFact)) {
+        abortedUnreadable = true;
+        break;
+      }
+      if (ev1.earliestFact || pre1Parsed) {
+        abortedToExisting = ev1.earliestFact ?? pre1Parsed;
+        break;
+      }
+
+      const pre2 = tryStorageGetItem(storage, ambKey);
+      const ev2 = inspectPersistedAmbEvents(storage, probeReference, true);
+      if (ev2.maxSeq > observedMaxSeq) observedMaxSeq = ev2.maxSeq;
+      const pre2Unreadable = !pre2.ok && !canConfirmKeyAbsentWithoutGetItem(storage, ambKey);
+      const pre2Parsed = pre2.ok ? parsePersistedAmbiguousRaw(pre2.value) : null;
+      const pre2Corrupt = pre2.ok && pre2.value !== null && pre2Parsed === null;
+      if (pre2Unreadable || pre2Corrupt || ev2.hasUnreadableOrCorrupt || (ev2.hasAnyEventOrUnreadable && !ev2.earliestFact)) {
+        abortedUnreadable = true;
+        break;
+      }
+      if (ev2.earliestFact || pre2Parsed) {
+        abortedToExisting = ev2.earliestFact ?? pre2Parsed;
+        break;
+      }
+      if (pre1.ok && pre2.ok && pre1.value === null && pre2.value === null) {
+        readyToWrite = true;
+        break;
+      }
+    }
+
+    if (abortedUnreadable) {
       return hasPreAmbCompletionEvidence(storage, probeReference, hintSlot)
         ? { won: false, fact: null }
-        : { won: true, fact };
+        : { won: true, fact: resolveLatestPersistedOrSynthAmbFact() };
     }
-    if (preWriteExisting !== null) {
-      authoritativeFact = preWriteExisting;
+    if (abortedToExisting !== null) {
+      authoritativeFact = abortedToExisting;
       ambDurable = true;
-    } else {
+    } else if (readyToWrite) {
       const toWriteFact: AmbiguousFact = markerStillPhantom
         ? { ...fact, hadPhantomCompletedMarker: true }
         : fact;
+      const serializedToWrite = JSON.stringify(toWriteFact);
       try {
-        storage.setItem(ambKey, JSON.stringify(toWriteFact));
+        storage.setItem(ambKey, serializedToWrite);
       } catch {
         // Ignore storage quota / security errors
       }
+      recordImmutableAmbWitness(storage, probeReference, serializedToWrite, observedMaxSeq);
+
+      const postWriteEvents = inspectPersistedAmbEvents(storage, probeReference, true);
       const verifyAmb = tryStorageGetItem(storage, ambKey);
-      if (verifyAmb.ok) {
+      if (postWriteEvents.earliestFact !== null) {
+        authoritativeFact = postWriteEvents.earliestFact;
+        ambDurable = true;
+        const canonicalStr = JSON.stringify(postWriteEvents.earliestFact);
+        if (verifyAmb.ok && verifyAmb.value !== canonicalStr) {
+          try {
+            storage.setItem(ambKey, canonicalStr);
+          } catch {
+            // Ignore quota error healing primary ambKey to first committer
+          }
+        }
+      } else if (verifyAmb.ok) {
         const parsedAfter = parsePersistedAmbiguousRaw(verifyAmb.value);
         if (parsedAfter !== null) {
           authoritativeFact = parsedAfter;
@@ -1765,27 +2113,30 @@ function finalizeCompletionTerminalOrder(
 }
 
 function applyAmbiguousLock(plan: SafeCashoutPlan, amb: AmbiguousFact): SafeCashoutPlan {
+  const baseOrig = SYNTHESIZED_UNREADABLE_AMB_ORIGINALS.get(plan) ?? plan;
   if (SYNTHESIZED_UNREADABLE_AMB_FACTS.has(amb)) {
-    return {
-      ...plan,
+    const locked: SafeCashoutPlan = {
+      ...baseOrig,
       probeStatus: 'AMBIGUOUS',
       probeSignature: null,
       probeSlot: null,
-      probeCheckedAt: plan.probeCheckedAt ?? plan.updatedAt,
-      probeDetail: plan.probeStatus === 'AMBIGUOUS' ? plan.probeDetail : amb.detail,
+      probeCheckedAt: baseOrig.probeCheckedAt ?? baseOrig.updatedAt,
+      probeDetail: baseOrig.probeStatus === 'AMBIGUOUS' ? baseOrig.probeDetail : amb.detail,
       creditAttestedAt: null,
       remainderSentSignature: null,
       remainderCompletedAt: null,
     };
+    SYNTHESIZED_UNREADABLE_AMB_ORIGINALS.set(locked, baseOrig);
+    return locked;
   }
   const checkedMs = Date.parse(amb.checkedAt);
-  const updatedMs = Date.parse(plan.updatedAt);
+  const updatedMs = Date.parse(baseOrig.updatedAt);
   const nextUpdatedAt =
     Number.isFinite(checkedMs) && (!Number.isFinite(updatedMs) || checkedMs > updatedMs)
       ? amb.checkedAt
-      : plan.updatedAt;
+      : baseOrig.updatedAt;
   return {
-    ...plan,
+    ...baseOrig,
     probeStatus: 'AMBIGUOUS',
     probeSignature: null,
     probeSlot: null,
@@ -1854,6 +2205,21 @@ export function selectPreferredPlan(
 ): SafeCashoutPlan | null {
   if (!preferred) return fallback;
   if (!fallback) return preferred;
+
+  const prefOrig = SYNTHESIZED_UNREADABLE_AMB_ORIGINALS.get(preferred) ?? null;
+  const fallOrig = SYNTHESIZED_UNREADABLE_AMB_ORIGINALS.get(fallback) ?? null;
+  if (prefOrig && fallOrig) {
+    const mergedOrig = selectPreferredPlan(prefOrig, fallOrig) ?? prefOrig;
+    return applyAmbiguousLock(mergedOrig, createSynthesizedUnreadableAmbFact());
+  }
+  if (prefOrig && !fallOrig) {
+    if (preferred.probeReference === fallback.probeReference) {
+      const mergedOrig = selectPreferredPlan(prefOrig, fallback) ?? prefOrig;
+      return applyAmbiguousLock(mergedOrig, createSynthesizedUnreadableAmbFact());
+    }
+  } else if (!prefOrig && fallOrig) {
+    return selectPreferredPlan(preferred, fallOrig);
+  }
 
   const isSameFlow = preferred.probeReference === fallback.probeReference;
   const prefCompleted = preferred.remainderCompletedAt !== null;
@@ -1973,7 +2339,7 @@ function sanitizeUnverifiedProbeFields(plan: SafeCashoutPlan): SafeCashoutPlan {
   ) {
     return plan;
   }
-  return {
+  const sanitized: SafeCashoutPlan = {
     ...plan,
     ...(clearUnverified ? { probeSignature: null, probeSlot: null } : {}),
     probeCheckedAt: normCheckedAt,
@@ -1981,6 +2347,11 @@ function sanitizeUnverifiedProbeFields(plan: SafeCashoutPlan): SafeCashoutPlan {
     remainderCompletedAt: normCompletedAt,
     updatedAt: normUpdatedAt,
   };
+  const orig = SYNTHESIZED_UNREADABLE_AMB_ORIGINALS.get(plan);
+  if (orig) {
+    SYNTHESIZED_UNREADABLE_AMB_ORIGINALS.set(sanitized, orig);
+  }
+  return sanitized;
 }
 
 function readLegacySlotCandidates(
@@ -2087,7 +2458,7 @@ function collectSlotItemKeysForFullScan(storage: StorageLike): Set<string> {
           keys.add(k);
         } else if (k.startsWith(ACTIVE_FLOW_REF_KEY_PREFIX)) {
           const slotKey = k.slice(ACTIVE_FLOW_REF_KEY_PREFIX.length);
-          const ref = storage.getItem(k);
+          const ref = safeStorageGetItem(storage, k);
           if (slotKey && ref) {
             keys.add(`${DONE_PLAN_SLOT_KEY_PREFIX}${slotKey}::${ref}`);
             keys.add(`${DRAFT_PLAN_SLOT_KEY_PREFIX}${slotKey}::${ref}`);
@@ -2120,13 +2491,7 @@ function collectSlotItemKeysForFullScan(storage: StorageLike): Set<string> {
     const tracked = ADAPTER_KNOWN_SLOT_KEYS.get(storage);
     if (tracked) {
       for (const k of tracked) {
-        try {
-          if (storage.getItem(k) !== null) {
-            keys.add(k);
-          }
-        } catch {
-          // Isolate storage read error
-        }
+        keys.add(k);
       }
     }
   }
@@ -2480,8 +2845,9 @@ export function applyCompletedTombstone(
 ): SafeCashoutPlan | null {
   if (!plan) return null;
 
-  const cleanInput = sanitizeUnverifiedProbeFields(plan);
-  if (SYNTHESIZED_ATTESTATION_PLANS.has(plan)) {
+  const unwrappedPlan = SYNTHESIZED_UNREADABLE_AMB_ORIGINALS.get(plan) ?? plan;
+  const cleanInput = sanitizeUnverifiedProbeFields(unwrappedPlan);
+  if (SYNTHESIZED_ATTESTATION_PLANS.has(unwrappedPlan)) {
     SYNTHESIZED_ATTESTATION_PLANS.add(cleanInput);
   }
   const slotHint = { routeKey: cleanInput.routeKey, inputAmountAtomic: cleanInput.inputAmountAtomic };
@@ -3104,8 +3470,13 @@ export function loadPlanForReference(
 ): SafeCashoutPlan | null {
   if (!probeReference) return null;
 
+  const unwrappedFallback = fallbackPlan
+    ? SYNTHESIZED_UNREADABLE_AMB_ORIGINALS.get(fallbackPlan) ?? fallbackPlan
+    : null;
   const validFallback =
-    fallbackPlan && fallbackPlan.probeReference === probeReference ? sanitizeUnverifiedProbeFields(fallbackPlan) : null;
+    unwrappedFallback && unwrappedFallback.probeReference === probeReference
+      ? sanitizeUnverifiedProbeFields(unwrappedFallback)
+      : null;
 
   if (!storage) {
     const memTs = extraCompletedFlows?.[probeReference] ?? null;
@@ -3354,8 +3725,9 @@ export function savePlanToStorage(
   plan: SafeCashoutPlan,
   extraCompletedFlows?: CompletedFlowsMap,
 ): SafeCashoutPlan {
-  const cleanIncoming = sanitizeUnverifiedProbeFields(plan);
-  if (SYNTHESIZED_ATTESTATION_PLANS.has(plan)) {
+  const unwrappedIncoming = SYNTHESIZED_UNREADABLE_AMB_ORIGINALS.get(plan) ?? plan;
+  const cleanIncoming = sanitizeUnverifiedProbeFields(unwrappedIncoming);
+  if (SYNTHESIZED_ATTESTATION_PLANS.has(unwrappedIncoming)) {
     SYNTHESIZED_ATTESTATION_PLANS.add(cleanIncoming);
   }
   const slotKey = buildPlanStorageKey(cleanIncoming.routeKey, cleanIncoming.inputAmountAtomic);
@@ -3495,6 +3867,14 @@ export function savePlanToStorage(
       (sameFlowDisk?.probeStatus === 'AMBIGUOUS'
         ? { checkedAt: sameFlowDisk.probeCheckedAt ?? sameFlowDisk.updatedAt, detail: sameFlowDisk.probeDetail }
         : null);
+    if (
+      winningCommittedAmbFact &&
+      existingAmb &&
+      !SYNTHESIZED_UNREADABLE_AMB_FACTS.has(existingAmb) &&
+      SYNTHESIZED_UNREADABLE_AMB_FACTS.has(winningCommittedAmbFact)
+    ) {
+      winningCommittedAmbFact = existingAmb;
+    }
     if (existingAmb && cleanIncoming.probeStatus !== 'AMBIGUOUS') {
       const lockedPlan = applyAmbiguousLock(cleanIncoming, existingAmb);
       if (SYNTHESIZED_UNREADABLE_AMB_FACTS.has(existingAmb)) {
@@ -3560,9 +3940,24 @@ export function savePlanToStorage(
     writeRemSigFact(storage, cleanIncoming.probeReference, cleanIncoming.remainderSentSignature);
   }
 
+  if (winningCommittedAmbFact && SYNTHESIZED_UNREADABLE_AMB_FACTS.has(winningCommittedAmbFact)) {
+    const recoveredMidSave = readWinningAmbiguousFact(storage, cleanIncoming.probeReference, slotHint);
+    if (recoveredMidSave && !SYNTHESIZED_UNREADABLE_AMB_FACTS.has(recoveredMidSave)) {
+      winningCommittedAmbFact = recoveredMidSave;
+    }
+  }
+
   const preMergedOwn = sameFlowDisk ? selectPreferredPlan(cleanIncoming, sameFlowDisk) ?? cleanIncoming : cleanIncoming;
+  const incomingAmbWhileExistingAmbUnreadable = Boolean(
+    winningCommittedAmbFact && SYNTHESIZED_UNREADABLE_AMB_FACTS.has(winningCommittedAmbFact),
+  );
   const effectivePlan = winningCommittedAmbFact
-    ? applyAmbiguousLock(preMergedOwn, winningCommittedAmbFact)
+    ? incomingAmbWhileExistingAmbUnreadable
+      ? applyAmbiguousLock(preMergedOwn, {
+          checkedAt: cleanIncoming.probeCheckedAt ?? cleanIncoming.updatedAt,
+          detail: cleanIncoming.probeDetail,
+        })
+      : applyAmbiguousLock(preMergedOwn, winningCommittedAmbFact)
     : applyCompletedTombstone(preMergedOwn, tombstones, storage, false) ?? preMergedOwn;
 
   let ownRecordDurable = false;
@@ -3719,20 +4114,27 @@ export function savePlanToStorage(
     const readBackDone = readSinglePlanItem(storage, doneKey);
     ownRecordDurable = Boolean(readBackDone && readBackDone.remainderCompletedAt !== null);
   } else if (effectivePlan.remainderCompletedAt === null) {
+    if (SYNTHESIZED_UNREADABLE_AMB_ORIGINALS.has(effectivePlan)) {
+      return effectivePlan;
+    }
     const completedMeanwhile = winningCommittedAmbFact
       ? null
       : getCompletedFlowTimestamp(storage, cleanIncoming.probeReference, tombstones, slotHint);
     if (completedMeanwhile) {
       return applyCompletedTombstone(effectivePlan, tombstones, storage, false) ?? effectivePlan;
     }
-    rememberSlotKeyForAdapter(storage, draftKey);
-    try {
-      storage.setItem(draftKey, JSON.stringify(effectivePlan));
-      registerItemInFallbackIndex(storage, draftKey);
-    } catch {
-      // Ignore storage quota / security errors
+    if (incomingAmbWhileExistingAmbUnreadable && sameFlowDisk !== null) {
+      ownRecordDurable = true;
+    } else {
+      rememberSlotKeyForAdapter(storage, draftKey);
+      try {
+        storage.setItem(draftKey, JSON.stringify(effectivePlan));
+        registerItemInFallbackIndex(storage, draftKey);
+      } catch {
+        // Ignore storage quota / security errors
+      }
+      ownRecordDurable = readSinglePlanItem(storage, draftKey) !== null;
     }
-    ownRecordDurable = readSinglePlanItem(storage, draftKey) !== null;
   } else {
     if (!previousActiveRef) {
       ensureFlowBorn(storage, slotKey, cleanIncoming.probeReference, ownEarliestIso);
@@ -3745,9 +4147,24 @@ export function savePlanToStorage(
     return applyCompletedTombstone(effectivePlan, tombstones, storage, false) ?? effectivePlan;
   }
 
-  const finalOwnPlan = winningCommittedAmbFact
-    ? effectivePlan
-    : applyCompletedTombstone(effectivePlan, tombstones, storage, false) ?? effectivePlan;
+  let finalOwnPlan = effectivePlan;
+  if (winningCommittedAmbFact) {
+    if (incomingAmbWhileExistingAmbUnreadable) {
+      const recoveredLate = readWinningAmbiguousFact(storage, cleanIncoming.probeReference, slotHint);
+      if (recoveredLate && !SYNTHESIZED_UNREADABLE_AMB_FACTS.has(recoveredLate)) {
+        finalOwnPlan = applyAmbiguousLock(preMergedOwn, recoveredLate);
+        if (ownRecordDurable) {
+          try {
+            storage.setItem(draftKey, JSON.stringify(finalOwnPlan));
+          } catch {
+            // Ignore quota errors refreshing recovered draft
+          }
+        }
+      }
+    }
+  } else {
+    finalOwnPlan = applyCompletedTombstone(effectivePlan, tombstones, storage, false) ?? effectivePlan;
+  }
 
   if (!ownRecordDurable) {
     return finalOwnPlan;

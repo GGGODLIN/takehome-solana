@@ -969,4 +969,67 @@ describe('TakeHomeApp + SafeCashoutStepper route-switch remount & tombstone regr
     expect(container.textContent).toContain('Disk AMBIGUOUS overrode unpersisted session-only completion.');
     expect(container.querySelectorAll('a[href^="solana:"]').length).toBe(0);
   });
+
+  it('heals temporary fail-closed AMBIGUOUS view on SafeCashoutStepper auto-save after transient ambKey read error recovers without minting ambKey', async () => {
+    const receipt = buildFixtureReceipt();
+    const okxRoute = receipt.rankedRoutes.find((r) => r.exchangeId === 'okex')!;
+    const verifiedFlowA = applyOnChainProbeResult(
+      {
+        ...createSafeCashoutPlan({
+          planId: 'plan-r33-autosave-heal',
+          mode: 'real',
+          route: okxRoute,
+          inputAmount: 500,
+          swapAmountConfirmedByUser: true,
+          totalSellAmount: 500,
+          depositAddress: DEPOSIT_ADDR,
+          probeReference: PROBE_REF_A,
+          remainderReference: REM_REF_A,
+          nowIso: '2026-12-07T11:50:00.000Z',
+        }),
+        swapCompleted: true,
+      },
+      {
+        status: 'ONCHAIN_VERIFIED_AWAITING_CREDIT',
+        signature: 'SigR33Heal111111111111111111111111111111111111111111111111111111111111111111111111111',
+        slot: 310_000_303,
+        detail: 'Verified probe awaiting exchange credit',
+        checkedAt: '2026-12-07T11:51:00.000Z',
+      },
+    );
+    savePlanToStorage(window.localStorage, verifiedFlowA);
+
+    const targetAmbKey = `takehome_fact_ambiguous_v1:${PROBE_REF_A}`;
+    const origGetItem = Storage.prototype.getItem;
+    const origKey = Storage.prototype.key;
+    let throwDuringInitialRestore = true;
+    const getSpy = vi.spyOn(Storage.prototype, 'getItem').mockImplementation(function (this: Storage, k: string) {
+      if (throwDuringInitialRestore && k === targetAmbKey) {
+        // Throw ONLY during initial `loadPlanForSlot`, then recover right before `SafeCashoutStepper` auto-save!
+        throwDuringInitialRestore = false;
+        throw new Error('SecurityError: transient ambKey read error during initial restore');
+      }
+      return origGetItem.call(this, k);
+    });
+    // Also block enumeration confirmation during that single transient throw so `ambKey` is genuinely `'unreadable'`!
+    let blockKeyOnce = true;
+    const keySpy = vi.spyOn(Storage.prototype, 'key').mockImplementation(function (this: Storage, idx: number) {
+      if (blockKeyOnce && !throwDuringInitialRestore) {
+        blockKeyOnce = false;
+        throw new Error('SecurityError: transient key() failure');
+      }
+      return origKey.call(this, idx);
+    });
+
+    await act(async () => {
+      root.render(React.createElement(TakeHomeApp, { initialReceipt: receipt }));
+    });
+
+    getSpy.mockRestore();
+    keySpy.mockRestore();
+
+    expect(window.localStorage.getItem(targetAmbKey)).toBeNull();
+    expect(container.textContent).not.toContain('Ambiguous probe state locked fail-closed');
+    expect(container.textContent).toContain('I See 1 USDC Credited in OKX');
+  });
 });

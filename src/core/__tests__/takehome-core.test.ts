@@ -4457,5 +4457,263 @@ describe('TakeHome R4 regression suite — plan storage, quote matching, shared 
     expect(returnedAmbPlan.probeDetail).toBe('First persisted ambiguous detail');
     expect(reloadedAmbPlan?.probeCheckedAt).toBe(returnedAmbPlan.probeCheckedAt);
     expect(reloadedAmbPlan?.probeDetail).toBe(returnedAmbPlan.probeDetail);
+
+    // 17a. R32 Medium #1: (i) Throwing `storage.length` getter MUST NOT throw out of `getCompletedFlowTimestamp`,
+    // and (ii) non-enumerable `{ getItem, setItem }` adapter where sole `done_plan_v6` receipt throws on read #1
+    // and recovers on read #2 alongside `COMPLETED` marker + losing `ambKey` MUST still return `'11:08'`!
+    const lenThrowRef = '5ZWj7a1f8tWkjBESHKgrLmXshuXxqeY9SYcfbshpAqP8';
+    const lenThrowRaw: Record<string, string> = {
+      [`takehome_completed_flow_v1:${lenThrowRef}`]: '2026-12-07T11:08:00.000Z',
+      [`takehome_first_terminal_v1:${lenThrowRef}`]: 'COMPLETED',
+      [`takehome_fact_ambiguous_v1:${lenThrowRef}`]: JSON.stringify({
+        checkedAt: '2026-12-07T11:09:00.000Z',
+        detail: 'Losing ambiguous with throwing length getter',
+      }),
+    };
+    const lenThrowStorage: StorageLike = {
+      getItem: (k) => (k in lenThrowRaw ? lenThrowRaw[k]! : null),
+      setItem: (k, v) => {
+        lenThrowRaw[k] = v;
+      },
+      get length(): number {
+        throw new Error('SecurityError: storage.length getter blocked');
+      },
+      key: () => {
+        throw new Error('SecurityError: storage.key blocked');
+      },
+    };
+    expect(() => getCompletedFlowTimestamp(lenThrowStorage, lenThrowRef)).not.toThrow();
+    expect(getCompletedFlowTimestamp(lenThrowStorage, lenThrowRef)).toBe('2026-12-07T11:08:00.000Z');
+
+    const nonEnumRef = '5ZWj7a1f8tWkjBESHKgrLmXshuXxqeY9SYcfbshpAqP9';
+    const nonEnumDoneKey = buildDonePlanSlotKey(swapRoute.routeKey, '3000000000', nonEnumRef);
+    const nonEnumMarkerKey = `takehome_first_terminal_v1:${nonEnumRef}`;
+    const nonEnumAmbKey = `takehome_fact_ambiguous_v1:${nonEnumRef}`;
+    const nonEnumRaw: Record<string, string> = {};
+    let failFirstDoneRead = false;
+    let nonEnumDoneReads = 0;
+    const nonEnumStorage: StorageLike = {
+      getItem: (k) => {
+        if (failFirstDoneRead && k === nonEnumDoneKey) {
+          nonEnumDoneReads += 1;
+          if (nonEnumDoneReads === 1) {
+            throw new Error('ReadError: transient 1st read failure on tracked non-enumerable doneKey');
+          }
+        }
+        return k in nonEnumRaw ? nonEnumRaw[k]! : null;
+      },
+      setItem: (k, v) => {
+        if (k !== nonEnumDoneKey && k !== nonEnumMarkerKey) {
+          throw new Error('QuotaExceededError');
+        }
+        nonEnumRaw[k] = v;
+      },
+    };
+    savePlanToStorage(nonEnumStorage, { ...doneA, probeReference: nonEnumRef });
+    // Remove sealed `'t'` so precedence relies strictly on `donePresence === 'unreadable'` + `markerKey === 'COMPLETED'`!
+    nonEnumRaw[nonEnumDoneKey] = JSON.stringify({
+      ...doneA,
+      probeReference: nonEnumRef,
+      remainderCompletedAt: '2026-12-07T11:08:00.000Z',
+    });
+    nonEnumRaw[nonEnumAmbKey] = JSON.stringify({
+      checkedAt: '2026-12-07T11:09:00.000Z',
+      detail: 'Losing ambiguous on non-enumerable adapter',
+    });
+    failFirstDoneRead = true;
+    expect(getCompletedFlowTimestamp(nonEnumStorage, nonEnumRef)).toBe('2026-12-07T11:08:00.000Z');
+
+    // 17b. R32 Medium #2: Temporary fail-closed `AMBIGUOUS` lock on transient `ambKey` read failure (i) mid-`savePlanToStorage`
+    // MUST NOT persist synthetic `AMBIGUOUS` into `draftKey`, and (ii) auto-saving a loaded temporary lock after recovery
+    // MUST unwrap to the real state without minting a phantom `ambKey`!
+    const midSaveOutageRef = '5ZWj7a1f8tWkjBESHKgrLmXshuXxqeY9SYcfbshpAqPA';
+    const midSaveAmbKey = `takehome_fact_ambiguous_v1:${midSaveOutageRef}`;
+    const midSaveDraftKey = `takehome_draft_v6:${slotKey}::${midSaveOutageRef}`;
+    const midSaveOutageRaw: Record<string, string> = {};
+    let midSaveAmbReads = 0;
+    let enableMidSaveAmbThrow = false;
+    const midSaveOutageStorage: StorageLike = {
+      getItem: (k) => {
+        if (enableMidSaveAmbThrow && k === midSaveAmbKey) {
+          midSaveAmbReads += 1;
+          // Succeeds on initial checks (`1..2`), then throws on the late `applyCompletedTombstone` check!
+          if (midSaveAmbReads >= 3) {
+            throw new Error('ReadError: late ambKey failure mid-save');
+          }
+        }
+        return k in midSaveOutageRaw ? midSaveOutageRaw[k]! : null;
+      },
+      setItem: (k, v) => {
+        midSaveOutageRaw[k] = v;
+      },
+    };
+    savePlanToStorage(midSaveOutageStorage, { ...verifiedA, probeReference: midSaveOutageRef });
+    enableMidSaveAmbThrow = true;
+    const midOutageRes = savePlanToStorage(midSaveOutageStorage, {
+      ...verifiedA,
+      probeReference: midSaveOutageRef,
+      updatedAt: '2026-12-07T11:05:00.000Z',
+    });
+    expect(midOutageRes.probeStatus).toBe('AMBIGUOUS');
+    expect(JSON.parse(midSaveOutageRaw[midSaveDraftKey]!).probeStatus).toBe('ONCHAIN_VERIFIED_AWAITING_CREDIT');
+    enableMidSaveAmbThrow = false;
+    expect(loadPlanForSlot(midSaveOutageStorage, swapRoute.routeKey, '3000000000')?.probeStatus).toBe(
+      'ONCHAIN_VERIFIED_AWAITING_CREDIT',
+    );
+    // Auto-saving `midOutageRes` after recovery MUST unwrap and NEVER create `midSaveAmbKey`!
+    const healedRes = savePlanToStorage(midSaveOutageStorage, midOutageRes);
+    expect(healedRes.probeStatus).toBe('ONCHAIN_VERIFIED_AWAITING_CREDIT');
+    expect(midSaveOutageRaw[midSaveAmbKey]).toBeUndefined();
+
+    // 17c. R32 Medium #3: (i) Truncated/corrupt non-null JSON in `ambKey` MUST NEVER be overwritten, AND
+    // (ii) an interleaved writer committing inside an outer writer's final `getItem(ambKey)` check before `setItem`
+    // MUST win and keep its first-committed `checkedAt` and `detail`!
+    const truncAmbRef = '5ZWj7a1f8tWkjBESHKgrLmXshuXxqeY9SYcfbshpAqPB';
+    const truncAmbKey = `takehome_fact_ambiguous_v1:${truncAmbRef}`;
+    const truncatedJson = '{"checkedAt":"2026-12-07T11:00:00.000Z","hadPhantomCompletedMarker":tr';
+    const truncStorage = createMemoryStorage({
+      [truncAmbKey]: truncatedJson,
+      [`takehome_first_terminal_v1:${truncAmbRef}`]: 'COMPLETED',
+      [`takehome_completed_flow_v1:${truncAmbRef}`]: '2026-12-07T11:08:00.000Z',
+    });
+    savePlanToStorage(
+      truncStorage,
+      applyOnChainProbeResult(
+        { ...baseA, probeReference: truncAmbRef, swapCompleted: true },
+        {
+          status: 'AMBIGUOUS',
+          signature: null,
+          slot: null,
+          detail: 'Must not overwrite truncated ambKey',
+          checkedAt: '2026-12-07T11:12:00.000Z',
+        },
+      ),
+    );
+    expect(truncStorage.store[truncAmbKey]).toBe(truncatedJson);
+    expect(getCompletedFlowTimestamp(truncStorage, truncAmbRef)).toBeNull();
+
+    const raceAmbRef = '5ZWj7a1f8tWkjBESHKgrLmXshuXxqeY9SYcfbshpAqPC';
+    const raceAmbKey = `takehome_fact_ambiguous_v1:${raceAmbRef}`;
+    const raceAmbRaw: Record<string, string> = {};
+    const directAmbRaceStorage: StorageLike = {
+      getItem: (k) => (k in raceAmbRaw ? raceAmbRaw[k]! : null),
+      setItem: (k, v) => {
+        raceAmbRaw[k] = v;
+      },
+      get length() {
+        return Object.keys(raceAmbRaw).length;
+      },
+      key: (i) => Object.keys(raceAmbRaw)[i] ?? null,
+    };
+    let outerAmbReadsInCommit = 0;
+    let innerAmbCommitted = false;
+    const interleavedAmbStorage: StorageLike = {
+      getItem: (k) => {
+        const val = k in raceAmbRaw ? raceAmbRaw[k]! : null;
+        if (
+          !innerAmbCommitted &&
+          k === raceAmbKey &&
+          (new Error().stack ?? '').includes('tryCommitAmbiguousFact')
+        ) {
+          outerAmbReadsInCommit += 1;
+          // Fire specifically on the final `pre2` read (`outerAmbReadsInCommit === 3`) right before `setItem(ambKey)`!
+          if (outerAmbReadsInCommit === 3) {
+            innerAmbCommitted = true;
+            savePlanToStorage(
+              directAmbRaceStorage,
+              applyOnChainProbeResult(
+                { ...baseA, probeReference: raceAmbRef, swapCompleted: true },
+                {
+                  status: 'AMBIGUOUS',
+                  signature: null,
+                  slot: null,
+                  detail: 'First committed inner writer detail',
+                  checkedAt: '2026-12-07T11:06:00.000Z',
+                },
+              ),
+            );
+          }
+        }
+        return val;
+      },
+      setItem: (k, v) => {
+        raceAmbRaw[k] = v;
+      },
+      get length() {
+        return Object.keys(raceAmbRaw).length;
+      },
+      key: (i) => Object.keys(raceAmbRaw)[i] ?? null,
+    };
+    const outerAmbRes = savePlanToStorage(
+      interleavedAmbStorage,
+      applyOnChainProbeResult(
+        { ...baseA, probeReference: raceAmbRef, swapCompleted: true },
+        {
+          status: 'AMBIGUOUS',
+          signature: null,
+          slot: null,
+          detail: 'Second committed outer writer detail',
+          checkedAt: '2026-12-07T11:02:00.000Z',
+        },
+      ),
+    );
+    expect(innerAmbCommitted).toBe(true);
+    expect(outerAmbRes.probeDetail).toBe('First committed inner writer detail');
+    expect(outerAmbRes.probeCheckedAt).toBe('2026-12-07T11:06:00.000Z');
+    expect(loadPlanForSlot(directAmbRaceStorage, swapRoute.routeKey, '3000000000')?.probeDetail).toBe(
+      'First committed inner writer detail',
+    );
+
+    // 17d. R32 Low #4: Single transient `getItem(ambKey)` throw at the start of `tryCommitAmbiguousFact` followed by
+    // immediate recovery in the same `savePlanToStorage` call MUST return the persisted `'11:00'` detail (not `'11:02'`)!
+    const singleThrowAmbRef = '5ZWj7a1f8tWkjBESHKgrLmXshuXxqeY9SYcfbshpAqPD';
+    const singleThrowAmbKey = `takehome_fact_ambiguous_v1:${singleThrowAmbRef}`;
+    const singleThrowRaw: Record<string, string> = {
+      [singleThrowAmbKey]: JSON.stringify({
+        checkedAt: '2026-12-07T11:00:00.000Z',
+        detail: 'Persisted 11:00 ambiguous detail',
+      }),
+      [`takehome_first_terminal_v1:${singleThrowAmbRef}`]: 'AMBIGUOUS',
+    };
+    let threwInTryCommitOnce = false;
+    const singleThrowAmbStorage: StorageLike = {
+      getItem: (k) => {
+        if (
+          !threwInTryCommitOnce &&
+          k === singleThrowAmbKey &&
+          (new Error().stack ?? '').includes('tryCommitAmbiguousFact')
+        ) {
+          threwInTryCommitOnce = true;
+          throw new Error('ReadError: one-time ambKey failure on initial tryCommitAmbiguousFact read');
+        }
+        return k in singleThrowRaw ? singleThrowRaw[k]! : null;
+      },
+      setItem: (k, v) => {
+        singleThrowRaw[k] = v;
+      },
+      get length() {
+        return Object.keys(singleThrowRaw).length;
+      },
+      key: (i) => Object.keys(singleThrowRaw)[i] ?? null,
+    };
+    const singleThrowRet = savePlanToStorage(
+      singleThrowAmbStorage,
+      applyOnChainProbeResult(
+        { ...baseA, probeReference: singleThrowAmbRef, swapCompleted: true },
+        {
+          status: 'AMBIGUOUS',
+          signature: null,
+          slot: null,
+          detail: 'Incoming 11:02 ambiguous detail',
+          checkedAt: '2026-12-07T11:02:00.000Z',
+        },
+      ),
+    );
+    expect(threwInTryCommitOnce).toBe(true);
+    expect(singleThrowRet.probeCheckedAt).toBe('2026-12-07T11:00:00.000Z');
+    expect(singleThrowRet.probeDetail).toBe('Persisted 11:00 ambiguous detail');
+    expect(loadPlanForSlot(singleThrowAmbStorage, swapRoute.routeKey, '3000000000')?.probeDetail).toBe(
+      'Persisted 11:00 ambiguous detail',
+    );
   });
 });

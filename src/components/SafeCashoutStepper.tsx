@@ -31,6 +31,7 @@ import {
   FIAT_CORRIDORS,
   formatAtomicToDecimal,
   isRemainderUnlocked,
+  isTemporaryUnreadableAmbiguousLock,
   isValidSolanaAddress,
   loadLegacySwapPlanForRoute,
   loadPlanForReference,
@@ -201,7 +202,9 @@ export function SafeCashoutStepper({
       }
 
       if (diskRefPlan.probeStatus === 'AMBIGUOUS') {
-        delete completedFlowsRef.current[diskRefPlan.probeReference];
+        if (!isTemporaryUnreadableAmbiguousLock(diskRefPlan)) {
+          delete completedFlowsRef.current[diskRefPlan.probeReference];
+        }
         const key = buildPlanStorageKey(diskRefPlan.routeKey, diskRefPlan.inputAmountAtomic);
         if (memoryPlansRef.current[key]?.probeReference === diskRefPlan.probeReference) {
           memoryPlansRef.current[key] = diskRefPlan;
@@ -216,6 +219,15 @@ export function SafeCashoutStepper({
             : prev,
         );
         return true;
+      }
+
+      if (isTemporaryUnreadableAmbiguousLock(target)) {
+        const key = buildPlanStorageKey(diskRefPlan.routeKey, diskRefPlan.inputAmountAtomic);
+        if (memoryPlansRef.current[key]?.probeReference === diskRefPlan.probeReference) {
+          memoryPlansRef.current[key] = diskRefPlan;
+        }
+        setPlan((prev) => (prev && prev.probeReference === diskRefPlan.probeReference ? diskRefPlan : prev));
+        return diskRefPlan.remainderCompletedAt !== null;
       }
 
       return target.remainderCompletedAt !== null;
@@ -332,7 +344,9 @@ export function SafeCashoutStepper({
     const effective = savePlanToStorage(storage, plan, completedFlowsRef.current);
     const key = buildPlanStorageKey(effective.routeKey, effective.inputAmountAtomic);
     if (effective.probeStatus === 'AMBIGUOUS') {
-      delete completedFlowsRef.current[effective.probeReference];
+      if (!isTemporaryUnreadableAmbiguousLock(effective)) {
+        delete completedFlowsRef.current[effective.probeReference];
+      }
       if (!memoryPlansRef.current[key] || memoryPlansRef.current[key]?.probeReference === effective.probeReference) {
         memoryPlansRef.current[key] = effective;
       }
