@@ -3912,7 +3912,7 @@ describe('TakeHome R4 regression suite — plan storage, quote matching, shared 
       expect(getCompletedFlowTimestamp(firstAmbStorage, firstAmbRef)).toBe('2026-12-07T11:04:00.000Z');
     }
 
-    // 12b. R27 Medium #2: Exact 8-spin stabilize loop exhaustion on `planKey` AND `doneKey` (`blockTargetReads === 1`
+    // 12b. R27 Medium #2: Exact 8-spin stabilize loop exhaustion on `planKey` AND `doneKey` (`directTargetReads === 1`
     // is `initialRead`, `2..9` are `spin = 0..7` `verifyBeforeFirst*` reads) MUST skip writing (`outerSetCalls === 0`)!
     for (const prefix of ['takehome_completed_plan_v1:', 'takehome_done_plan_v6:'] as const) {
       const spinRef =
@@ -4058,48 +4058,161 @@ describe('TakeHome R4 regression suite — plan storage, quote matching, shared 
       ).toBe('AMBIGUOUS');
     }
 
-    // 14a. R29 Medium #1: Alternating transient `ambKey` read errors (e.g. 1st `ambKey` read succeeds seeing `AMBIGUOUS`,
-    // next `ambKey` read throws) MUST NEVER misclassify a present `AMBIGUOUS` fact into `completed_wins` / `'t'` seal!
-    const altErrRef = '5ZWj7a1f8tWkjBESHKgrLmXshuXxqeY9SYcfbshpAqPx';
-    const altAmbKey = `takehome_fact_ambiguous_v1:${altErrRef}`;
-    const altRaw: Record<string, string> = {
-      [altAmbKey]: JSON.stringify({
-        checkedAt: '2026-12-07T11:07:00.000Z',
-        detail: 'Pre-existing AMBIGUOUS before alternating read errors',
+    // 14a. R29 Medium #1: Inject `AMBIGUOUS` right on `initialFlowRead` inside `persistIndependentCompletion` (after
+    // top-of-`savePlanToStorage` pre-checks passed!) and test transient `ambKey` read failure on EITHER read #1
+    // (single-read throw) OR read #3 (`d009d0c`'s 3rd-read throw inside `readWinningAmbiguousFact`)!
+    for (const throwOnReadNum of [1, 3] as const) {
+      const altErrRef =
+        throwOnReadNum === 1
+          ? '5ZWj7a1f8tWkjBESHKgrLmXshuXxqeY9SYcfbshpAqPx'
+          : '5ZWj7a1f8tWkjBESHKgrLmXshuXxqeY9SYcfbshpAqP1';
+      const altAmbKey = `takehome_fact_ambiguous_v1:${altErrRef}`;
+      const altFlowKey = `takehome_completed_flow_v1:${altErrRef}`;
+      const altRaw: Record<string, string> = {};
+      let armedInFlowWriter = false;
+      let ambReadsInFlowWriter = 0;
+      let enableSingleThrow = true;
+      const altStorage: StorageLike = {
+        getItem: (k) => {
+          if (!armedInFlowWriter && k === altFlowKey && isDirectCallFromWriter('persistIndependentCompletion')) {
+            armedInFlowWriter = true;
+            altRaw[altAmbKey] = JSON.stringify({
+              checkedAt: '2026-12-07T11:07:00.000Z',
+              detail: 'Injected AMBIGUOUS right on initialFlowRead',
+            });
+          }
+          if (enableSingleThrow && armedInFlowWriter && k === altAmbKey) {
+            ambReadsInFlowWriter += 1;
+            if (ambReadsInFlowWriter === throwOnReadNum) {
+              throw new Error('ReadError: transient ambKey read failure inside flowKey check');
+            }
+          }
+          return k in altRaw ? altRaw[k]! : null;
+        },
+        setItem: (k, v) => {
+          if (k !== altFlowKey) {
+            throw new Error('QuotaExceededError');
+          }
+          altRaw[k] = v;
+        },
+        get length() {
+          return Object.keys(altRaw).length;
+        },
+        key: (i) => Object.keys(altRaw)[i] ?? null,
+      };
+      savePlanToStorage(altStorage, { ...doneA, probeReference: altErrRef });
+      expect(armedInFlowWriter).toBe(true);
+      expect(altRaw[altFlowKey]).toBeUndefined();
+      enableSingleThrow = false;
+      expect(getCompletedFlowTimestamp(altStorage, altErrRef)).toBeNull();
+      expect(
+        loadPlanForReference(
+          altStorage,
+          swapRoute.routeKey,
+          '3000000000',
+          altErrRef,
+          undefined,
+          { ...baseA, probeReference: altErrRef },
+        )?.probeStatus,
+      ).toBe('AMBIGUOUS');
+    }
+
+    // 15a. R30 Medium #1: Transient read error on the sole completion key AFTER `finalizeCompletionTerminalOrder`
+    // already confirmed `doneDurable` (or while non-phantom `markerKey === 'COMPLETED'` + losing `ambKey` exist)
+    // MUST NEVER overwrite `markerKey = 'COMPLETED'` with `'AMBIGUOUS'`!
+    const preserveTermRef = '5ZWj7a1f8tWkjBESHKgrLmXshuXxqeY9SYcfbshpAqPy';
+    const preserveFlowKey = `takehome_completed_flow_v1:${preserveTermRef}`;
+    const preserveAmbKey = `takehome_fact_ambiguous_v1:${preserveTermRef}`;
+    const preserveMarkerKey = `takehome_first_terminal_v1:${preserveTermRef}`;
+    const preserveTermRaw: Record<string, string> = {
+      [preserveFlowKey]: '2026-12-07T11:08:00.000Z',
+      [preserveMarkerKey]: 'COMPLETED',
+      [preserveAmbKey]: JSON.stringify({
+        checkedAt: '2026-12-07T11:09:00.000Z',
+        detail: 'Late ambiguous after COMPLETED terminal marker',
       }),
     };
-    let ambReadIdx = 0;
-    let enableAlternatingThrows = true;
-    const altStorage: StorageLike = {
+    let finalizeFlowReads = 0;
+    let enableFinalizeFlowThrow = true;
+    const preserveTermStorage: StorageLike = {
       getItem: (k) => {
-        if (enableAlternatingThrows && k === altAmbKey) {
-          ambReadIdx += 1;
-          if (ambReadIdx % 2 === 0) {
-            throw new Error('ReadError: alternating ambKey read failure');
+        if (
+          enableFinalizeFlowThrow &&
+          k === preserveFlowKey &&
+          (new Error().stack ?? '').includes('finalizeCompletionTerminalOrder')
+        ) {
+          finalizeFlowReads += 1;
+          if (finalizeFlowReads >= 2) {
+            throw new Error('ReadError: transient flowKey failure during second scan');
           }
         }
-        return k in altRaw ? altRaw[k]! : null;
+        return k in preserveTermRaw ? preserveTermRaw[k]! : null;
       },
       setItem: (k, v) => {
-        altRaw[k] = v;
+        if (k !== preserveFlowKey && k !== preserveMarkerKey) {
+          throw new Error('QuotaExceededError');
+        }
+        preserveTermRaw[k] = v;
       },
       get length() {
-        return Object.keys(altRaw).length;
+        return Object.keys(preserveTermRaw).length;
       },
-      key: (i) => Object.keys(altRaw)[i] ?? null,
+      key: (i) => Object.keys(preserveTermRaw)[i] ?? null,
     };
-    savePlanToStorage(altStorage, { ...doneA, probeReference: altErrRef });
-    enableAlternatingThrows = false;
-    expect(getCompletedFlowTimestamp(altStorage, altErrRef)).toBeNull();
-    expect(
-      loadPlanForReference(
-        altStorage,
-        swapRoute.routeKey,
-        '3000000000',
-        altErrRef,
-        undefined,
-        { ...baseA, probeReference: altErrRef },
-      )?.probeStatus,
-    ).toBe('AMBIGUOUS');
+    savePlanToStorage(preserveTermStorage, { ...doneA, probeReference: preserveTermRef });
+    enableFinalizeFlowThrow = false;
+    expect(preserveTermRaw[preserveMarkerKey]).toBe('COMPLETED');
+    expect(getCompletedFlowTimestamp(preserveTermStorage, preserveTermRef)).toBe('2026-12-07T11:08:00.000Z');
+
+    // 15b. R30 Medium #2: `tryCommitAmbiguousFact` repairing a phantom `'COMPLETED'` marker when `ambKey` ALREADY
+    // exists on disk (temporarily unreadable) and an unsealed completion appears on the post-`AMBIGUOUS_PENDING`
+    // re-check MUST NOT write `'COMPLETED'` back to `markerKey`, preserving `AMBIGUOUS` once readable!
+    const phantomRepairRef = '5ZWj7a1f8tWkjBESHKgrLmXshuXxqeY9SYcfbshpAqPz';
+    const phantomFlowKey = `takehome_completed_flow_v1:${phantomRepairRef}`;
+    const phantomAmbKey = `takehome_fact_ambiguous_v1:${phantomRepairRef}`;
+    const phantomMarkerKey = `takehome_first_terminal_v1:${phantomRepairRef}`;
+    const phantomRepairRaw: Record<string, string> = {
+      [phantomMarkerKey]: 'COMPLETED',
+      [phantomAmbKey]: JSON.stringify({
+        checkedAt: '2026-12-07T11:07:00.000Z',
+        detail: 'Existing AMBIGUOUS before unsealed completion and transient ambKey error',
+        hadPhantomCompletedMarker: true,
+      }),
+    };
+    let throwOnPhantomAmb = true;
+    const phantomRepairStorage: StorageLike = {
+      getItem: (k) => {
+        if (throwOnPhantomAmb && k === phantomAmbKey) {
+          throw new Error('ReadError: transient ambKey read error during phantom repair');
+        }
+        return k in phantomRepairRaw ? phantomRepairRaw[k]! : null;
+      },
+      setItem: (k, v) => {
+        phantomRepairRaw[k] = v;
+        if (k === phantomMarkerKey && v === 'AMBIGUOUS_PENDING') {
+          // Unsealed completion arrives right after phantom marker was set to `AMBIGUOUS_PENDING`!
+          phantomRepairRaw[phantomFlowKey] = '2026-12-07T11:08:00.000Z';
+        }
+      },
+      get length() {
+        return Object.keys(phantomRepairRaw).length;
+      },
+      key: (i) => Object.keys(phantomRepairRaw)[i] ?? null,
+    };
+    const ambRepairPlan = applyOnChainProbeResult(
+      { ...baseA, probeReference: phantomRepairRef, swapCompleted: true },
+      {
+        status: 'AMBIGUOUS',
+        signature: null,
+        slot: null,
+        detail: 'Re-saving ambiguous while ambKey temporarily unreadable',
+        checkedAt: '2026-12-07T11:07:30.000Z',
+      },
+    );
+    savePlanToStorage(phantomRepairStorage, ambRepairPlan);
+    expect(phantomRepairRaw[phantomMarkerKey]).not.toBe('COMPLETED');
+    throwOnPhantomAmb = false;
+    expect(getCompletedFlowTimestamp(phantomRepairStorage, phantomRepairRef)).toBeNull();
+    expect(loadPlanForSlot(phantomRepairStorage, swapRoute.routeKey, '3000000000')?.probeStatus).toBe('AMBIGUOUS');
   });
 });

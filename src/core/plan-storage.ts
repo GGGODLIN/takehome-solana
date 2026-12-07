@@ -1195,10 +1195,57 @@ function isAmbiguousConfirmedAbsent(storage: StorageLike | null, probeReference:
  * - Keeps `'unreadable'` distinct from `'absent'` so neither `'t'` seals nor `'COMPLETED'` terminal markers
  *   are ever minted when `ambKey` read fails without confirmed absence.
  */
+function hasUnreadableCompletionKeyForRef(
+  storage: StorageLike,
+  probeReference: string,
+  hintSlot?: { routeKey: string; inputAmountAtomic: string },
+): boolean {
+  const candidateKeys = [
+    buildCompletedFlowKey(probeReference),
+    buildCompletedPlanKey(probeReference),
+    COMPLETED_FLOWS_STORAGE_KEY,
+  ];
+  for (let i = 0; i < LEGACY_SHARD_COUNT; i += 1) {
+    candidateKeys.push(`${FACT_DONE_TS_KEY_PREFIX}${probeReference}:${i}`);
+  }
+  if (hintSlot) {
+    candidateKeys.push(buildDonePlanSlotKey(hintSlot.routeKey, hintSlot.inputAmountAtomic, probeReference));
+    candidateKeys.push(buildPlanSlotItemKey(hintSlot.routeKey, hintSlot.inputAmountAtomic, probeReference));
+  }
+  for (const key of candidateKeys) {
+    const res = tryStorageGetItem(storage, key);
+    if (!res.ok && !canConfirmKeyAbsentWithoutGetItem(storage, key)) {
+      return true;
+    }
+  }
+  try {
+    if (typeof storage.length === 'number' && typeof storage.key === 'function') {
+      const doneLeafPrefix = `${FACT_DONE_TS_KEY_PREFIX}${probeReference}:L:`;
+      const refSuffix = `::${probeReference}`;
+      for (let i = 0; i < storage.length; i += 1) {
+        const k = storage.key(i);
+        if (!k) continue;
+        if (
+          k.startsWith(doneLeafPrefix) ||
+          ((k.startsWith(DONE_PLAN_SLOT_KEY_PREFIX) || k.startsWith(PLAN_SLOT_KEY_PREFIX)) && k.endsWith(refSuffix))
+        ) {
+          if (!tryStorageGetItem(storage, k).ok) {
+            return true;
+          }
+        }
+      }
+    }
+  } catch {
+    return true;
+  }
+  return false;
+}
+
 function inspectAmbiguousState(
   storage: StorageLike | null,
   probeReference: string,
   hintSlot?: { routeKey: string; inputAmountAtomic: string },
+  knownDoneDurable = false,
 ): AmbiguousInspection {
   if (!storage || !probeReference) return { status: 'absent' };
   const ambKey = `${FACT_AMBIGUOUS_KEY_PREFIX}${probeReference}`;
@@ -1218,7 +1265,16 @@ function inspectAmbiguousState(
   }
   if (!fact) return { status: 'absent' };
 
-  if (!hasRawCompletionOnDisk(storage, probeReference, hintSlot, true)) {
+  const rawDone = knownDoneDurable || hasRawCompletionOnDisk(storage, probeReference, hintSlot, true);
+  if (!rawDone) {
+    // If a completion key threw a transient read error (cannot be confirmed absent) while a non-phantom
+    // `'COMPLETED'` terminal marker exists, do NOT misclassify as `ambiguous_wins`!
+    if (!fact.hadPhantomCompletedMarker && hasUnreadableCompletionKeyForRef(storage, probeReference, hintSlot)) {
+      const markerRes = tryStorageGetItem(storage, `${FIRST_TERMINAL_KEY_PREFIX}${probeReference}`);
+      if (markerRes.ok && markerRes.value === 'COMPLETED') {
+        return { status: 'completed_wins', fact };
+      }
+    }
     return { status: 'ambiguous_wins', fact };
   }
   if (hasPreAmbCompletionEvidence(storage, probeReference, hintSlot)) {
@@ -1334,19 +1390,32 @@ function tryCommitAmbiguousFact(
   }
 
   if (hasRawCompletionOnDisk(storage, probeReference, hintSlot, true)) {
-    try {
-      if (isAmbiguousConfirmedAbsent(storage, probeReference) && !storage.getItem(markerKey)) {
-        storage.setItem(markerKey, 'COMPLETED');
+    const preAmb = inspectAmbiguousState(storage, probeReference, hintSlot, true);
+    if (preAmb.status === 'absent' || preAmb.status === 'completed_wins') {
+      try {
+        if (
+          (preAmb.status === 'absent' ? isAmbiguousConfirmedAbsent(storage, probeReference) : true) &&
+          !storage.getItem(markerKey)
+        ) {
+          storage.setItem(markerKey, 'COMPLETED');
+        }
+      } catch {
+        // Ignore quota errors on terminal marker
       }
-    } catch {
-      // Ignore quota errors on terminal marker
+      return false;
     }
-    return false;
+    if (preAmb.status === 'unreadable' && hasPreAmbCompletionEvidence(storage, probeReference, hintSlot)) {
+      return false;
+    }
+    if (preAmb.status === 'ambiguous_wins') {
+      return true;
+    }
+    // `ambKey` is unreadable and no pre-amb seal exists -> fall through to persist `fact` fail-closed!
   }
 
-  // `hasRawCompletionOnDisk` is FALSE right now -> any existing `'COMPLETED'` marker is 100% phantom!
+  // If `hasRawCompletionOnDisk` was FALSE right now (and no completion key is unreadable), any `'COMPLETED'` marker is phantom!
   let markerStillPhantom = false;
-  if (initialMarker === 'COMPLETED') {
+  if (initialMarker === 'COMPLETED' && !hasUnreadableCompletionKeyForRef(storage, probeReference, hintSlot)) {
     try {
       storage.setItem(markerKey, 'AMBIGUOUS_PENDING');
     } catch {
@@ -1357,14 +1426,21 @@ function tryCommitAmbiguousFact(
     } catch {
       markerStillPhantom = true;
     }
-    // Re-check immediately so any completion injected during marker inspection/write is honored before `ambKey`!
+    // Re-check immediately so any completion injected during marker inspection/write is honored ONLY if `ambKey`
+    // is confirmed absent or completion holds a pre-ambiguous `'t'` witness seal!
     if (hasRawCompletionOnDisk(storage, probeReference, hintSlot, true)) {
-      try {
-        storage.setItem(markerKey, 'COMPLETED');
-      } catch {
-        // Ignore quota errors on terminal marker
+      if (
+        isAmbiguousConfirmedAbsent(storage, probeReference) ||
+        hasPreAmbCompletionEvidence(storage, probeReference, hintSlot)
+      ) {
+        try {
+          storage.setItem(markerKey, 'COMPLETED');
+        } catch {
+          // Ignore quota errors on terminal marker
+        }
+        return false;
       }
-      return false;
+      markerStillPhantom = true;
     }
   }
 
@@ -1444,7 +1520,7 @@ function finalizeCompletionTerminalOrder(
 ): AmbiguousFact | null {
   const markerKey = `${FIRST_TERMINAL_KEY_PREFIX}${probeReference}`;
   const doneDurable = hasRawCompletionOnDisk(storage, probeReference, hintSlot, false);
-  const ambState = inspectAmbiguousState(storage, probeReference, hintSlot);
+  const ambState = inspectAmbiguousState(storage, probeReference, hintSlot, doneDurable);
 
   if (ambState.status === 'absent') {
     if (doneDurable) {
@@ -1487,6 +1563,13 @@ function finalizeCompletionTerminalOrder(
   }
 
   const ambNow = ambState.fact;
+  // Never overwrite a non-phantom `'COMPLETED'` marker if a completion key had a transient read error!
+  if (!ambNow.hadPhantomCompletedMarker && hasUnreadableCompletionKeyForRef(storage, probeReference, hintSlot)) {
+    const curMarker = tryStorageGetItem(storage, markerKey);
+    if (!curMarker.ok || curMarker.value === 'COMPLETED') {
+      return null;
+    }
+  }
 
   try {
     storage.setItem(markerKey, 'AMBIGUOUS');
@@ -1990,9 +2073,16 @@ function resolveCanonicalCompletionForRef(
     return { earliestCompletedAt: earliest, bestCompletedPlan: null, winningAmbiguous: null };
   }
 
-  const winningAmb = readWinningAmbiguousFact(storage, probeReference, hintSlot);
-  if (winningAmb) {
-    return { earliestCompletedAt: null, bestCompletedPlan: null, winningAmbiguous: winningAmb };
+  const initialAmbState = inspectAmbiguousState(storage, probeReference, hintSlot);
+  if (initialAmbState.status === 'ambiguous_wins') {
+    return { earliestCompletedAt: null, bestCompletedPlan: null, winningAmbiguous: initialAmbState.fact };
+  }
+  if (
+    initialAmbState.status === 'unreadable' &&
+    !hasPreAmbCompletionEvidence(storage, probeReference, hintSlot) &&
+    tryStorageGetItem(storage, `${FIRST_TERMINAL_KEY_PREFIX}${probeReference}`).value !== 'COMPLETED'
+  ) {
+    return { earliestCompletedAt: earliest, bestCompletedPlan: null, winningAmbiguous: null };
   }
 
   const mergeCandidatePlan = (cand: SafeCashoutPlan | null) => {
@@ -2113,9 +2203,23 @@ function resolveCanonicalCompletionForRef(
           inputAmountAtomic: (bestPlan as SafeCashoutPlan).inputAmountAtomic,
         }
       : undefined);
-  const finalAmb = readWinningAmbiguousFact(storage, probeReference, slotForFinalAmb);
-  if (finalAmb) {
-    return { earliestCompletedAt: null, bestCompletedPlan: null, winningAmbiguous: finalAmb };
+  const finalAmbState = inspectAmbiguousState(storage, probeReference, slotForFinalAmb);
+  if (finalAmbState.status === 'ambiguous_wins') {
+    return { earliestCompletedAt: null, bestCompletedPlan: null, winningAmbiguous: finalAmbState.fact };
+  }
+  if (
+    finalAmbState.status === 'unreadable' &&
+    !hasPreAmbCompletionEvidence(storage, probeReference, slotForFinalAmb) &&
+    tryStorageGetItem(storage, `${FIRST_TERMINAL_KEY_PREFIX}${probeReference}`).value !== 'COMPLETED'
+  ) {
+    return {
+      earliestCompletedAt:
+        extraCompletedFlows?.[probeReference] !== undefined
+          ? normalizeUnsealedIso(extraCompletedFlows[probeReference])
+          : null,
+      bestCompletedPlan: null,
+      winningAmbiguous: null,
+    };
   }
 
   if (bestPlan && earliest) {
@@ -3172,6 +3276,7 @@ export function savePlanToStorage(
   const priorCompletedAt = getCompletedFlowTimestamp(storage, cleanIncoming.probeReference, tombstones, slotHint);
 
   // Enforce Peterson's 2-process protocol for AMBIGUOUS vs COMPLETED!
+  let incomingAmbiguousWon = false;
   if (!priorCompletedAt) {
     if (cleanIncoming.probeStatus === 'AMBIGUOUS') {
       const ambWon = tryCommitAmbiguousFact(
@@ -3188,6 +3293,7 @@ export function savePlanToStorage(
         const baseOwn = sameFlowDisk ? selectPreferredPlan(sameFlowDisk, cleanIncoming) ?? cleanIncoming : cleanIncoming;
         return applyCompletedTombstone(baseOwn, tombstones, storage, false) ?? baseOwn;
       }
+      incomingAmbiguousWon = true;
     }
 
     const existingAmb =
@@ -3258,7 +3364,12 @@ export function savePlanToStorage(
   }
 
   const preMergedOwn = sameFlowDisk ? selectPreferredPlan(cleanIncoming, sameFlowDisk) ?? cleanIncoming : cleanIncoming;
-  const effectivePlan = applyCompletedTombstone(preMergedOwn, tombstones, storage, false) ?? preMergedOwn;
+  const effectivePlan = incomingAmbiguousWon
+    ? applyAmbiguousLock(preMergedOwn, {
+        checkedAt: cleanIncoming.probeCheckedAt ?? cleanIncoming.updatedAt,
+        detail: cleanIncoming.probeDetail,
+      })
+    : applyCompletedTombstone(preMergedOwn, tombstones, storage, false) ?? preMergedOwn;
 
   let ownRecordDurable = false;
   if (cleanIncoming.remainderCompletedAt !== null && effectivePlan.remainderCompletedAt !== null) {
@@ -3414,7 +3525,9 @@ export function savePlanToStorage(
     const readBackDone = readSinglePlanItem(storage, doneKey);
     ownRecordDurable = Boolean(readBackDone && readBackDone.remainderCompletedAt !== null);
   } else if (effectivePlan.remainderCompletedAt === null) {
-    const completedMeanwhile = getCompletedFlowTimestamp(storage, cleanIncoming.probeReference, tombstones, slotHint);
+    const completedMeanwhile = incomingAmbiguousWon
+      ? null
+      : getCompletedFlowTimestamp(storage, cleanIncoming.probeReference, tombstones, slotHint);
     if (completedMeanwhile) {
       return applyCompletedTombstone(effectivePlan, tombstones, storage, false) ?? effectivePlan;
     }
@@ -3438,7 +3551,9 @@ export function savePlanToStorage(
     return applyCompletedTombstone(effectivePlan, tombstones, storage, false) ?? effectivePlan;
   }
 
-  const finalOwnPlan = applyCompletedTombstone(effectivePlan, tombstones, storage, false) ?? effectivePlan;
+  const finalOwnPlan = incomingAmbiguousWon
+    ? effectivePlan
+    : applyCompletedTombstone(effectivePlan, tombstones, storage, false) ?? effectivePlan;
 
   if (!ownRecordDurable) {
     return finalOwnPlan;
