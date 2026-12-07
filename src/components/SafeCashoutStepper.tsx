@@ -131,6 +131,8 @@ export function SafeCashoutStepper({
 
   const verifyReqIdRef = useRef(0);
   const verifyAbortRef = useRef<AbortController | null>(null);
+  // In-memory fallback map preserves active real plans across same-route re-quotes even when localStorage throws SecurityError
+  const memoryPlansRef = useRef<Record<string, SafeCashoutPlan>>({});
 
   const cancelPendingVerify = () => {
     verifyReqIdRef.current += 1;
@@ -153,7 +155,8 @@ export function SafeCashoutStepper({
     setLegacySwapRecord(loadLegacySwapPlanForRoute(storage, route.routeKey));
 
     const plansMap = loadPlansMapFromStorage(storage);
-    const candidate = plansMap[buildPlanStorageKey(route.routeKey, inputAmountAtomic)] ?? null;
+    const storageKey = buildPlanStorageKey(route.routeKey, inputAmountAtomic);
+    const candidate = plansMap[storageKey] ?? memoryPlansRef.current[storageKey] ?? null;
     const restored = doesPlanMatchQuote(candidate, route, inputAmountAtomic, estimatedSellAtomic) ? candidate : null;
 
     if (restored) {
@@ -210,6 +213,7 @@ export function SafeCashoutStepper({
   // Persist crash-resumable state per (routeKey, inputAmountAtomic) only when plan matches current quote
   useEffect(() => {
     if (!plan || !planMatchesRoute) return;
+    memoryPlansRef.current[buildPlanStorageKey(plan.routeKey, plan.inputAmountAtomic)] = plan;
     savePlanToStorage(getSafeLocalStorage(), plan);
   }, [plan, planMatchesRoute]);
 
@@ -349,7 +353,10 @@ export function SafeCashoutStepper({
   const remainderAmountDisplay = activePlan.remainderAmountAtomic
     ? formatAtomicToDecimal(BigInt(activePlan.remainderAmountAtomic), planSellMeta.decimals)
     : null;
-  const totalSellDisplay = formatAtomicToDecimal(BigInt(activePlan.totalSellAmountAtomic), planSellMeta.decimals);
+  const totalSellDisplay =
+    activePlan.requiresSwap && !activePlan.swapAmountConfirmedByUser
+      ? estimatedSellDecimal
+      : formatAtomicToDecimal(BigInt(activePlan.totalSellAmountAtomic), planSellMeta.decimals);
   const matchesReceiptEstimate = !activePlan.requiresSwap || activePlan.totalSellAmountAtomic === estimatedSellAtomic;
   const actualIndicativeTakeHome =
     matchesReceiptEstimate && route.breakdown

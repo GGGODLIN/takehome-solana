@@ -101,14 +101,40 @@ export function doesPlanMatchQuote(
   if (!plan.requiresSwap) {
     return plan.totalSellAmountAtomic === estimatedSellAtomic;
   }
-  // For swap routes on the SAME inputAmountAtomic:
-  // - If user already confirmed actual post-swap received amount, preserve it across live re-quotes.
-  // - If awaiting swap confirmation, preserve when estimatedSellAtomic matches (or real mode address is locked).
-  return (
-    plan.swapAmountConfirmedByUser ||
-    plan.totalSellAmountAtomic === estimatedSellAtomic ||
-    plan.mode === 'real'
-  );
+  // For swap routes on the exact same route + inputAmountAtomic, preserve the plan identity across
+  // live Jupiter re-quotes (both confirmed real plans and unconfirmed real/walkthrough plans).
+  return true;
+}
+
+function loadAnyLegacyV2SwapPlan(storage: StorageLike | null): LegacySwapPlanRecord | null {
+  if (!storage) return null;
+  try {
+    const legacyRaw = storage.getItem('takehome_safe_cashout_plan_v2');
+    if (!legacyRaw) return null;
+    const legacyJson: unknown = JSON.parse(legacyRaw);
+    if (savedPlanV3Schema.safeParse(legacyJson).success) return null;
+    const v2 = savedPlanV2Schema.safeParse(legacyJson);
+    if (v2.success && v2.data.requiresSwap) {
+      return v2.data;
+    }
+  } catch {
+    // Ignore storage or JSON errors
+  }
+  return null;
+}
+
+/**
+ * Detects a tainted v3 copy created by an earlier v2->v3 migration that copied `totalSellAmountAtomic`
+ * into `inputAmountAtomic` for a swap plan (where `inputAsset !== sellAsset`).
+ */
+function isTaintedLegacyV2SwapCopy(
+  entry: SafeCashoutPlan,
+  legacyV2Swap: LegacySwapPlanRecord | null,
+): boolean {
+  if (!legacyV2Swap || !entry.requiresSwap) return false;
+  if (entry.routeKey !== legacyV2Swap.routeKey) return false;
+  if (entry.inputAmountAtomic !== entry.totalSellAmountAtomic) return false;
+  return entry.planId === legacyV2Swap.planId || entry.probeReference === legacyV2Swap.probeReference;
 }
 
 /**
@@ -117,12 +143,13 @@ export function doesPlanMatchQuote(
  * Precedence (lowest -> highest): legacy v2 (direct routes only) < legacy v3 single < current v3 plans map.
  *
  * Legacy v2 swap plans did not record `inputAmountAtomic` (e.g., 300 USDC = 300000000 could collide with
- * 0.3 SOL = 300000000), so they are NEVER migrated into payable plans; instead they stay untouched in storage
- * and are surfaced read-only via `loadLegacySwapPlanForRoute`.
+ * 0.3 SOL = 300000000), so neither the raw v2 swap key nor any previously migrated tainted copy in v3
+ * storage is ever loaded as a payable plan; instead it stays read-only via `loadLegacySwapPlanForRoute`.
  */
 export function loadPlansMapFromStorage(storage: StorageLike | null): Record<string, SafeCashoutPlan> {
   if (!storage) return {};
   const map: Record<string, SafeCashoutPlan> = {};
+  const legacyV2Swap = loadAnyLegacyV2SwapPlan(storage);
 
   // 1. Migrate legacy single-plan keys in ascending version order (v2 first, then v3)
   for (const legacyKey of LEGACY_STORAGE_KEYS_ASC) {
@@ -132,7 +159,9 @@ export function loadPlansMapFromStorage(storage: StorageLike | null): Record<str
       const legacyJson: unknown = JSON.parse(legacyRaw);
       const v3 = savedPlanV3Schema.safeParse(legacyJson);
       if (v3.success) {
-        map[buildPlanStorageKey(v3.data.routeKey, v3.data.inputAmountAtomic)] = v3.data;
+        if (!isTaintedLegacyV2SwapCopy(v3.data, legacyV2Swap)) {
+          map[buildPlanStorageKey(v3.data.routeKey, v3.data.inputAmountAtomic)] = v3.data;
+        }
         continue;
       }
       const v2 = savedPlanV2Schema.safeParse(legacyJson);
@@ -150,7 +179,7 @@ export function loadPlansMapFromStorage(storage: StorageLike | null): Record<str
     }
   }
 
-  // 2. Overlay current plans map (highest precedence)
+  // 2. Overlay current plans map (highest precedence), stripping any tainted v2-migrated swap copies
   try {
     const rawMap = storage.getItem(STORAGE_MAP_KEY);
     if (rawMap) {
@@ -158,7 +187,7 @@ export function loadPlansMapFromStorage(storage: StorageLike | null): Record<str
       if (parsedObj && typeof parsedObj === 'object' && !Array.isArray(parsedObj)) {
         for (const val of Object.values(parsedObj as Record<string, unknown>)) {
           const parsed = savedPlanV3Schema.safeParse(val);
-          if (parsed.success) {
+          if (parsed.success && !isTaintedLegacyV2SwapCopy(parsed.data, legacyV2Swap)) {
             map[buildPlanStorageKey(parsed.data.routeKey, parsed.data.inputAmountAtomic)] = parsed.data;
           }
         }
@@ -179,18 +208,9 @@ export function loadLegacySwapPlanForRoute(
   storage: StorageLike | null,
   routeKey: string,
 ): LegacySwapPlanRecord | null {
-  if (!storage) return null;
-  try {
-    const legacyRaw = storage.getItem('takehome_safe_cashout_plan_v2');
-    if (!legacyRaw) return null;
-    const legacyJson: unknown = JSON.parse(legacyRaw);
-    if (savedPlanV3Schema.safeParse(legacyJson).success) return null;
-    const v2 = savedPlanV2Schema.safeParse(legacyJson);
-    if (v2.success && v2.data.requiresSwap && v2.data.routeKey === routeKey) {
-      return v2.data;
-    }
-  } catch {
-    // Ignore storage or JSON errors
+  const v2Swap = loadAnyLegacyV2SwapPlan(storage);
+  if (v2Swap && v2Swap.routeKey === routeKey) {
+    return v2Swap;
   }
   return null;
 }

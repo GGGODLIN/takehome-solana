@@ -888,18 +888,21 @@ describe('TakeHome R4 regression suite — plan storage, quote matching, shared 
     const swapRoute = receipt3Sol.rankedRoutes[0]!;
     const v3SwapUnlocked = attestExchangeCreditReceived(
       applyOnChainProbeResult(
-        createSafeCashoutPlan({
-          planId: 'plan-v2-swap',
-          mode: 'real',
-          route: swapRoute,
-          inputAmount: 3,
-          swapAmountConfirmedByUser: true,
-          totalSellAmount: 300, // 300 USDC = 300000000 atomic (same string as 0.3 SOL in lamports!)
-          depositAddress: DEPOSIT_ADDR,
-          probeReference: PROBE_REF,
-          remainderReference: REM_REF,
-          nowIso: MOCK_NOW,
-        }),
+        {
+          ...createSafeCashoutPlan({
+            planId: 'plan-v2-swap',
+            mode: 'real',
+            route: swapRoute,
+            inputAmount: 3,
+            swapAmountConfirmedByUser: true,
+            totalSellAmount: 300, // 300 USDC = 300000000 atomic (same string as 0.3 SOL in lamports!)
+            depositAddress: DEPOSIT_ADDR,
+            probeReference: PROBE_REF,
+            remainderReference: REM_REF,
+            nowIso: MOCK_NOW,
+          }),
+          swapCompleted: true,
+        },
         {
           status: 'ONCHAIN_VERIFIED_AWAITING_CREDIT',
           signature: 'Sig111111111111111111111111111111111111111111111111111111111111111111111111111111111111',
@@ -914,11 +917,20 @@ describe('TakeHome R4 regression suite — plan storage, quote matching, shared 
     delete legacyV2Swap.inputAmountAtomic;
     delete legacyV2Swap.swapAmountConfirmedByUser;
 
+    // Simulate a tainted copy previously migrated into STORAGE_MAP_KEY by R5 (inputAmountAtomic === totalSellAmountAtomic)
+    const taintedV3Copy = {
+      ...v3SwapUnlocked,
+      inputAmountAtomic: v3SwapUnlocked.totalSellAmountAtomic, // "300000000" colliding with 0.3 SOL!
+    };
+
     const storage = createMemoryStorage({
       takehome_safe_cashout_plan_v2: JSON.stringify(legacyV2Swap),
+      [STORAGE_MAP_KEY]: JSON.stringify({
+        [buildPlanStorageKey(swapRoute.routeKey, '300000000')]: taintedV3Copy,
+      }),
     });
 
-    // MUST NOT collide with 0.3 SOL (300000000 lamports) in active payable plans map
+    // MUST reject BOTH raw v2 swap key AND previously migrated tainted v3 map copy for 0.3 SOL (300000000 lamports)
     const activeMap = loadPlansMapFromStorage(storage);
     expect(activeMap[buildPlanStorageKey(swapRoute.routeKey, '300000000')]).toBeUndefined();
     expect(Object.keys(activeMap)).toHaveLength(0);
@@ -927,6 +939,23 @@ describe('TakeHome R4 regression suite — plan storage, quote matching, shared 
     const archived = loadLegacySwapPlanForRoute(storage, swapRoute.routeKey);
     expect(archived?.probeReference).toBe(PROBE_REF);
     expect(archived?.totalSellAmount).toBe(300);
+    expect(archived?.swapCompleted).toBe(true);
+
+    // Unconfirmed walkthrough swap plan MUST preserve identity across live re-quotes on the same inputAmountAtomic
+    const walkthroughPending = createSafeCashoutPlan({
+      planId: 'plan-walkthrough-1sol',
+      mode: 'simulated_walkthrough',
+      route: swapRoute,
+      inputAmount: 1,
+      swapAmountConfirmedByUser: false,
+      totalSellAmount: 120,
+      depositAddress: DEPOSIT_ADDR,
+      probeReference: PROBE_REF,
+      remainderReference: REM_REF,
+      nowIso: MOCK_NOW,
+    });
+    expect(doesPlanMatchQuote(walkthroughPending, swapRoute, '1000000000', '95000000')).toBe(true);
+    expect(doesPlanMatchQuote(walkthroughPending, swapRoute, '2000000000', '190000000')).toBe(false);
 
     // Unavailable storage (e.g. SecurityError returning null) MUST NOT throw
     expect(loadPlansMapFromStorage(null)).toEqual({});
