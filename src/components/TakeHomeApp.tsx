@@ -19,6 +19,7 @@ import {
   FIAT_CORRIDORS,
   FIAT_ORDER,
   isValidSolanaAddress,
+  MAX_LIVE_SNAPSHOT_AGE_MS,
   type CashoutAsset,
   type FiatCode,
   type QuoteReceipt,
@@ -103,6 +104,14 @@ export function TakeHomeApp({ initialReceipt }: TakeHomeAppProps) {
   const [loading, setLoading] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [showQuarantine, setShowQuarantine] = useState(true);
+  // Live clock tick so open tabs automatically enforce 15-minute staleness & config expiry gates
+  const [nowMs, setNowMs] = useState<number>(() => Date.parse(initialReceipt.evaluatedAt) || Date.now());
+
+  useEffect(() => {
+    setNowMs(Date.now());
+    const id = window.setInterval(() => setNowMs(Date.now()), 30_000);
+    return () => window.clearInterval(id);
+  }, []);
 
   const quoteReqIdRef = useRef(0);
   const quoteAbortRef = useRef<AbortController | null>(null);
@@ -208,6 +217,16 @@ export function TakeHomeApp({ initialReceipt }: TakeHomeAppProps) {
       null
     );
   }, [receipt.rankedRoutes, selectedRouteKey]);
+
+  const liveSnapshotStale = useMemo(() => {
+    if (receipt.marketStale) return true;
+    const fetchedMs = Date.parse(receipt.marketSource.fetchedAt);
+    if (!Number.isFinite(fetchedMs)) return true;
+    if (nowMs - fetchedMs > MAX_LIVE_SNAPSHOT_AGE_MS) return true;
+    const todayIso = new Date(nowMs).toISOString().slice(0, 10);
+    if (selectedRoute && todayIso > selectedRoute.routeDef.expiresAt) return true;
+    return false;
+  }, [receipt.marketStale, receipt.marketSource.fetchedAt, nowMs, selectedRoute]);
 
   const handleSubmitQuote = (e: React.FormEvent) => {
     e.preventDefault();
@@ -895,13 +914,14 @@ export function TakeHomeApp({ initialReceipt }: TakeHomeAppProps) {
           </section>
         )}
 
-        {/* Guided 3-Step Safe Cashout Stepper */}
+        {/* Guided 3-Step Safe Cashout Stepper — keyed by routeKey so route switches never bleed stale plan state */}
         {selectedRoute && (
           <SafeCashoutStepper
+            key={selectedRoute.routeKey}
             route={selectedRoute}
             inputAmount={receipt.input.inputAmount}
             quoteOutOfSync={!isQuoteInSync}
-            marketStale={receipt.marketStale}
+            marketStale={liveSnapshotStale}
           />
         )}
 

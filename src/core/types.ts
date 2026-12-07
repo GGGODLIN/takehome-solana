@@ -217,6 +217,10 @@ export interface SafeCashoutPlan {
   inputAsset: CashoutAsset;
   sellAsset: CashoutAsset;
   requiresSwap: boolean;
+  /** Exact atomic integer string for the user's input asset amount (anchors swap plans across re-quotes). */
+  inputAmountAtomic: string;
+  /** True once the user explicitly entered & locked their actual post-swap received amount in real mode. */
+  swapAmountConfirmedByUser: boolean;
   /** Exact atomic integer string for sell quantity (prevents floating-point drift). */
   totalSellAmountAtomic: string;
   totalSellAmount: number;

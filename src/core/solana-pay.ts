@@ -53,29 +53,50 @@ export function isValidSolanaAddress(address: string): boolean {
 }
 
 /**
+ * Converts a finite positive JS number into an exact non-scientific decimal string WITHOUT rounding.
+ */
+function numberToExactDecimalString(value: number): string | null {
+  if (!Number.isFinite(value) || value <= 0) return null;
+  const s = value.toString();
+  if (!s.includes('e') && !s.includes('E')) return s;
+  const [mantissa, expPart] = s.toLowerCase().split('e');
+  if (!mantissa || !expPart) return null;
+  const exp = Number.parseInt(expPart, 10);
+  if (!Number.isInteger(exp)) return null;
+  const [intPart, fracPart = ''] = mantissa.split('.');
+  const digits = `${intPart}${fracPart}`;
+  const decimalPos = intPart!.length + exp;
+  if (decimalPos <= 0) {
+    return `0.${'0'.repeat(-decimalPos)}${digits}`;
+  }
+  if (decimalPos >= digits.length) {
+    return `${digits}${'0'.repeat(decimalPos - digits.length)}`;
+  }
+  return `${digits.slice(0, decimalPos)}.${digits.slice(decimalPos)}`;
+}
+
+/**
  * Strict decimal-string / finite-number to atomic `bigint` converter.
- * Rejects NaN, Infinity, <= 0, excess fractional precision, and sub-atomic values that truncate to 0n.
+ * Rejects NaN, Infinity, <= 0, excess fractional precision (NO silent rounding!), and sub-atomic values.
  */
 export function parseDecimalToAtomic(amount: number | string, decimals: number): bigint | null {
   if (!Number.isInteger(decimals) || decimals < 0 || decimals > 18) return null;
 
   let rawStr: string;
   if (typeof amount === 'number') {
-    if (!Number.isFinite(amount) || amount <= 0) return null;
-    rawStr = amount.toFixed(decimals);
-    // Strip trailing zeros after decimal point for clean validation
-    if (rawStr.includes('.')) {
-      rawStr = rawStr.replace(/0+$/, '').replace(/\.$/, '');
-    }
+    const exact = numberToExactDecimalString(amount);
+    if (exact === null) return null;
+    rawStr = exact;
   } else {
     rawStr = amount.trim();
   }
 
   if (!/^\d+(\.\d+)?$/.test(rawStr)) return null;
   const [whole, frac = ''] = rawStr.split('.');
-  if (frac.length > decimals) return null;
+  const trimmedFrac = frac.replace(/0+$/, '');
+  if (trimmedFrac.length > decimals) return null;
 
-  const paddedFrac = frac.padEnd(decimals, '0');
+  const paddedFrac = trimmedFrac.padEnd(decimals, '0');
   const atomic = BigInt(whole!) * 10n ** BigInt(decimals) + BigInt(paddedFrac || '0');
   return atomic > 0n ? atomic : null;
 }
@@ -250,35 +271,40 @@ export function verifyProbeTransactions(params: {
       continue;
     }
 
-    // If instruction-level transfers were parsed (Solana Pay spec path), enforce transfer-instruction proof first
-    if (tx.parsedTransfers && tx.parsedTransfers.length > 0) {
-      const matchingInstrs = tx.parsedTransfers.filter((ins) => {
-        if (!ins.readonlyReferenceKeys.includes(params.expectedReference)) return false;
-        let insAmt: bigint;
-        try {
-          insAmt = BigInt(ins.amountAtomic);
-        } catch {
-          return false;
-        }
-        if (insAmt !== params.expectedAtomic) return false;
+    // Strictly enforce Solana Pay spec: a transfer instruction MUST exist and attach `expectedReference`
+    // directly as a read-only non-signer key on that transfer instruction (never fall back to balance-only!).
+    const transfers = tx.parsedTransfers ?? [];
+    if (transfers.length === 0) {
+      lastMismatchDetail = `Transaction ${tx.signature.slice(0, 10)}... had no verifiable Solana Pay transfer instruction.`;
+      continue;
+    }
 
-        if (params.expectedAsset === 'SOL') {
-          return ins.kind === 'system-transfer' && ins.destination === params.expectedRecipient;
-        }
-        if (ins.kind !== 'spl-transfer' || ins.mint !== assetMeta.mint) return false;
-        if (params.expectedDestinationAta) {
-          return ins.destination === params.expectedDestinationAta;
-        }
-        return ins.destinationOwner === params.expectedRecipient;
-      });
-
-      if (matchingInstrs.length !== 1) {
-        lastMismatchDetail =
-          matchingInstrs.length > 1
-            ? `Transaction ${tx.signature.slice(0, 10)}... contained multiple matching transfer instructions.`
-            : `Transaction ${tx.signature.slice(0, 10)}... transfer instruction did not match expected recipient, mint, amount, and read-only reference.`;
-        continue;
+    const matchingInstrs = transfers.filter((ins) => {
+      if (!ins.readonlyReferenceKeys.includes(params.expectedReference)) return false;
+      let insAmt: bigint;
+      try {
+        insAmt = BigInt(ins.amountAtomic);
+      } catch {
+        return false;
       }
+      if (insAmt !== params.expectedAtomic) return false;
+
+      if (params.expectedAsset === 'SOL') {
+        return ins.kind === 'system-transfer' && ins.destination === params.expectedRecipient;
+      }
+      if (ins.kind !== 'spl-transfer' || ins.mint !== assetMeta.mint) return false;
+      if (params.expectedDestinationAta) {
+        return ins.destination === params.expectedDestinationAta;
+      }
+      return ins.destinationOwner === params.expectedRecipient;
+    });
+
+    if (matchingInstrs.length !== 1) {
+      lastMismatchDetail =
+        matchingInstrs.length > 1
+          ? `Transaction ${tx.signature.slice(0, 10)}... contained multiple matching transfer instructions.`
+          : `Transaction ${tx.signature.slice(0, 10)}... transfer instruction did not match expected recipient, mint, amount, and read-only reference.`;
+      continue;
     }
 
     if (params.expectedAsset === 'SOL') {

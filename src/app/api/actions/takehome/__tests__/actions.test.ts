@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { GET as actionsJsonGet } from '@/app/actions.json/route';
-import { POST as actionsPost } from '@/app/api/actions/takehome/route';
+import { GET as actionsGet, POST as actionsPost } from '@/app/api/actions/takehome/route';
 
 describe('Solana Actions v2.4.2 routes — schema & PII protection', () => {
   it('exposes official v2.4.2 CORS headers and explicit root mapping on /actions.json', async () => {
@@ -12,15 +12,44 @@ describe('Solana Actions v2.4.2 routes — schema & PII protection', () => {
     expect(body.rules.some((r) => r.pathPattern === '/')).toBe(true);
   });
 
-  it('rejects unvalidated or PII strings in Actions POST with 400 and never reflects them', async () => {
+  it('rejects unvalidated PII strings, extra query params, and hex amounts in Actions GET & POST with 400', async () => {
     const badReq = new Request(
       'https://takehome.example/api/actions/takehome?fiat=EUR&asset=USDC&amount=fixture@example.invalid',
       { method: 'POST' },
     );
     const badRes = await actionsPost(badReq);
     expect(badRes.status).toBe(400);
-    const badText = await badRes.text();
-    expect(badText).not.toContain('fixture@example.invalid');
+    expect(await badRes.text()).not.toContain('fixture@example.invalid');
+
+    const hexPost = await actionsPost(
+      new Request('https://takehome.example/api/actions/takehome?fiat=EUR&asset=USDC&amount=0x10', {
+        method: 'POST',
+      }),
+    );
+    expect(hexPost.status).toBe(400);
+
+    const extraPiiPost = await actionsPost(
+      new Request(
+        'https://takehome.example/api/actions/takehome?fiat=EUR&asset=USDC&amount=500&note=user@example.invalid',
+        { method: 'POST' },
+      ),
+    );
+    expect(extraPiiPost.status).toBe(400);
+
+    const extraPiiGet = await actionsGet(
+      new Request(
+        'https://takehome.example/api/actions/takehome?fiat=EUR&asset=USDC&amount=500&note=user@example.invalid',
+        { method: 'GET' },
+      ),
+    );
+    expect(extraPiiGet.status).toBe(400);
+
+    const hexGet = await actionsGet(
+      new Request('https://takehome.example/api/actions/takehome?fiat=EUR&asset=USDC&amount=0x10', {
+        method: 'GET',
+      }),
+    );
+    expect(hexGet.status).toBe(400);
 
     const okReq = new Request(
       'https://takehome.example/api/actions/takehome?fiat=EUR&asset=USDC&amount=500',

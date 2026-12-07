@@ -122,6 +122,19 @@ describe('TakeHome pure core — off-ramp calculator & quarantine rules', () => 
     const tamperedQuarantine = structuredClone(receipt);
     tamperedQuarantine.quarantinedRoutes[0]!.exclusionReasons = [];
     expect(replayQuoteReceipt(tamperedQuarantine).matched).toBe(false);
+
+    // Tampering rankedCount, marketStale, or savingsVsWorstLocal MUST fail replay
+    const tamperedSummary = structuredClone(receipt);
+    tamperedSummary.summary.rankedCount = 99;
+    expect(replayQuoteReceipt(tamperedSummary).matched).toBe(false);
+
+    const tamperedStale = structuredClone(receipt);
+    tamperedStale.marketStale = true;
+    expect(replayQuoteReceipt(tamperedStale).matched).toBe(false);
+
+    const tamperedSavings = structuredClone(receipt);
+    tamperedSavings.rankedRoutes[0]!.savingsVsWorstLocal = 999;
+    expect(replayQuoteReceipt(tamperedSavings).matched).toBe(false);
   });
 
   it('quarantines BitoPro Solana USDC and MAX Solana USDT as UNSUPPORTED_SOLANA_DEPOSIT and blocks USDC->SOL routing', () => {
@@ -394,10 +407,12 @@ describe('TakeHome pure core — Exact Atomic Splitting, State Machine & Solana 
     expect(exact.remainderAmountAtomic).toBe('95006000');
     expect(BigInt(exact.probeAmountAtomic!) + BigInt(exact.remainderAmountAtomic!)).toBe(100_006_000n);
 
-    // NaN / Infinity / 0 / sub-atomic MUST be rejected
+    // NaN / Infinity / 0 / sub-atomic / over-precision JS numbers MUST be rejected (NO silent rounding!)
     expect(computeSafeProbeAmount(krakenEur, Number.NaN).eligible).toBe(false);
     expect(computeSafeProbeAmount(krakenEur, 0).eligible).toBe(false);
     expect(parseDecimalToAtomic('0.0000001', 6)).toBeNull();
+    expect(parseDecimalToAtomic(0.0000009, 6)).toBeNull();
+    expect(parseDecimalToAtomic(100.0060009, 6)).toBeNull();
     expect(parseDecimalToAtomic('0.000000001', 9)).toBe(1n);
 
     // Total 8 USDC: probe 5 leaves 3 < min 5 -> PROBE_INELIGIBLE
@@ -584,6 +599,17 @@ describe('TakeHome pure core — Exact Atomic Splitting, State Machine & Solana 
       expectedAtomic,
     });
     expect(multiAccount.status).toBe('MISMATCH');
+
+    // Missing parsed transfer instructions MUST fail closed (never fall back to balance-only!)
+    const noInstr = verifyProbeTransactions({
+      candidates: [{ ...validTx, parsedTransfers: [] }],
+      expectedRecipient: DEPOSIT_ADDR,
+      expectedReference: PROBE_REF,
+      expectedAsset: 'USDC',
+      expectedAtomic,
+      expectedDestinationAta: DEST_ATA,
+    });
+    expect(noInstr.status).toBe('MISMATCH');
 
     // Duplicate finalized matches -> AMBIGUOUS
     const ambiguous = verifyProbeTransactions({

@@ -127,11 +127,13 @@ function validateSimplePrices(raw: unknown): MarketSnapshot['simplePrices'] {
 
 function normalizeTicker(
   coinId: 'usd-coin' | 'tether' | 'solana',
-  raw: RawCoinGeckoTicker,
+  raw: unknown,
 ): ExchangeTickerSnapshot | null {
-  const exchangeId = typeof raw.market?.identifier === 'string' ? raw.market.identifier.trim() : '';
-  const target = typeof raw.target === 'string' ? raw.target.trim().toUpperCase() : '';
-  if (!exchangeId || !target || typeof raw.last !== 'number' || !Number.isFinite(raw.last) || raw.last <= 0) {
+  if (!raw || typeof raw !== 'object') return null;
+  const row = raw as RawCoinGeckoTicker;
+  const exchangeId = typeof row.market?.identifier === 'string' ? row.market.identifier.trim() : '';
+  const target = typeof row.target === 'string' ? row.target.trim().toUpperCase() : '';
+  if (!exchangeId || !target || typeof row.last !== 'number' || !Number.isFinite(row.last) || row.last <= 0) {
     return null;
   }
   if (!FIAT_ORDER.includes(target as (typeof FIAT_ORDER)[number])) {
@@ -140,31 +142,31 @@ function normalizeTicker(
 
   return {
     exchangeId,
-    exchangeName: typeof raw.market?.name === 'string' && raw.market.name.trim() ? raw.market.name.trim() : exchangeId,
+    exchangeName: typeof row.market?.name === 'string' && row.market.name.trim() ? row.market.name.trim() : exchangeId,
     coinId,
-    base: typeof raw.base === 'string' && raw.base.trim() ? raw.base.trim().toUpperCase() : coinId,
+    base: typeof row.base === 'string' && row.base.trim() ? row.base.trim().toUpperCase() : coinId,
     target,
-    last: raw.last,
+    last: row.last,
     convertedLastUsd:
-      typeof raw.converted_last?.usd === 'number' && Number.isFinite(raw.converted_last.usd) && raw.converted_last.usd > 0
-        ? raw.converted_last.usd
+      typeof row.converted_last?.usd === 'number' && Number.isFinite(row.converted_last.usd) && row.converted_last.usd > 0
+        ? row.converted_last.usd
         : null,
     bidAskSpreadPct:
-      typeof raw.bid_ask_spread_percentage === 'number' && Number.isFinite(raw.bid_ask_spread_percentage)
-        ? raw.bid_ask_spread_percentage
+      typeof row.bid_ask_spread_percentage === 'number' && Number.isFinite(row.bid_ask_spread_percentage)
+        ? row.bid_ask_spread_percentage
         : null,
     costToMoveDownUsd:
-      typeof raw.cost_to_move_down_usd === 'number' && Number.isFinite(raw.cost_to_move_down_usd)
-        ? raw.cost_to_move_down_usd
+      typeof row.cost_to_move_down_usd === 'number' && Number.isFinite(row.cost_to_move_down_usd)
+        ? row.cost_to_move_down_usd
         : null,
     volumeUsd:
-      typeof raw.converted_volume?.usd === 'number' && Number.isFinite(raw.converted_volume.usd)
-        ? raw.converted_volume.usd
+      typeof row.converted_volume?.usd === 'number' && Number.isFinite(row.converted_volume.usd)
+        ? row.converted_volume.usd
         : null,
-    isStale: Boolean(raw.is_stale),
-    isAnomaly: Boolean(raw.is_anomaly),
-    timestamp: typeof raw.timestamp === 'string' ? raw.timestamp : null,
-    tradeUrl: typeof raw.trade_url === 'string' ? raw.trade_url : null,
+    isStale: Boolean(row.is_stale),
+    isAnomaly: Boolean(row.is_anomaly),
+    timestamp: typeof row.timestamp === 'string' ? row.timestamp : null,
+    tradeUrl: typeof row.trade_url === 'string' ? row.trade_url : null,
   };
 }
 
@@ -218,39 +220,43 @@ async function fetchLiveFromTier(
     return { snapshot: null, authFailed };
   }
 
-  const simpleRes = settled[0] as PromiseFulfilledResult<unknown>;
-  const simplePrices = validateSimplePrices(simpleRes.value);
+  try {
+    const simpleRes = settled[0] as PromiseFulfilledResult<unknown>;
+    const simplePrices = validateSimplePrices(simpleRes.value);
 
-  const deduped = new Map<string, ExchangeTickerSnapshot>();
-  for (let i = 0; i < tickerTasks.length; i++) {
-    const coinId = tickerTasks[i]!.coinId;
-    const tickerRes = settled[i + 1] as PromiseFulfilledResult<RawCoinGeckoTickersResponse>;
-    const rawList = Array.isArray(tickerRes.value?.tickers) ? (tickerRes.value.tickers as RawCoinGeckoTicker[]) : [];
-    for (const raw of rawList) {
-      const normalized = normalizeTicker(coinId, raw);
-      if (!normalized) continue;
-      const key = `${normalized.exchangeId}|${normalized.coinId}|${normalized.target}`;
-      const existing = deduped.get(key);
-      if (!existing || (normalized.volumeUsd ?? 0) > (existing.volumeUsd ?? 0)) {
-        deduped.set(key, normalized);
+    const deduped = new Map<string, ExchangeTickerSnapshot>();
+    for (let i = 0; i < tickerTasks.length; i++) {
+      const coinId = tickerTasks[i]!.coinId;
+      const tickerRes = settled[i + 1] as PromiseFulfilledResult<RawCoinGeckoTickersResponse>;
+      const rawList = Array.isArray(tickerRes.value?.tickers) ? tickerRes.value.tickers : [];
+      for (const raw of rawList) {
+        const normalized = normalizeTicker(coinId, raw);
+        if (!normalized) continue;
+        const key = `${normalized.exchangeId}|${normalized.coinId}|${normalized.target}`;
+        const existing = deduped.get(key);
+        if (!existing || (normalized.volumeUsd ?? 0) > (existing.volumeUsd ?? 0)) {
+          deduped.set(key, normalized);
+        }
       }
     }
-  }
 
-  const nowMs = Date.now();
-  return {
-    authFailed: false,
-    snapshot: {
-      schemaVersion: '1.0.0',
-      sourceTier: tier === 'pro' ? 'pro' : 'demo',
-      fetchedAt: new Date(nowMs).toISOString(),
-      expiresAt: new Date(nowMs + CACHE_TTL_MS).toISOString(),
-      cacheAgeMs: 0,
-      simplePrices,
-      tickers: Array.from(deduped.values()),
-      warnings: [],
-    },
-  };
+    const nowMs = Date.now();
+    return {
+      authFailed: false,
+      snapshot: {
+        schemaVersion: '1.0.0',
+        sourceTier: tier === 'pro' ? 'pro' : 'demo',
+        fetchedAt: new Date(nowMs).toISOString(),
+        expiresAt: new Date(nowMs + CACHE_TTL_MS).toISOString(),
+        cacheAgeMs: 0,
+        simplePrices,
+        tickers: Array.from(deduped.values()),
+        warnings: [],
+      },
+    };
+  } catch {
+    return { snapshot: null, authFailed: false };
+  }
 }
 
 export async function loadRecordedMarketSnapshot(): Promise<MarketSnapshot> {

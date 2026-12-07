@@ -126,6 +126,8 @@ export function createSafeCashoutPlan(params: {
   planId: string;
   mode: 'real' | 'simulated_walkthrough';
   route: RouteEvaluation;
+  inputAmount?: number | string;
+  swapAmountConfirmedByUser?: boolean;
   totalSellAmount: number | string;
   depositAddress: string;
   probeReference: string;
@@ -135,12 +137,17 @@ export function createSafeCashoutPlan(params: {
   if (params.probeReference === params.remainderReference) {
     throw new Error('probeReference and remainderReference must be distinct.');
   }
+  const inputMeta = CASHOUT_ASSETS[params.route.inputAsset];
   const assetMeta = CASHOUT_ASSETS[params.route.sellAsset];
   const probeCalc = computeSafeProbeAmount(params.route.routeDef, params.totalSellAmount);
   const totalAtomic =
     probeCalc.totalAtomic ?? parseDecimalToAtomic(params.totalSellAmount, assetMeta.decimals)?.toString() ?? '0';
   const totalHuman =
     totalAtomic !== '0' ? Number(formatAtomicToDecimal(BigInt(totalAtomic), assetMeta.decimals)) : 0;
+  const inputAtomic =
+    params.inputAmount !== undefined
+      ? parseDecimalToAtomic(params.inputAmount, inputMeta.decimals)?.toString() ?? totalAtomic
+      : totalAtomic;
 
   return {
     schemaVersion: '1.0.0',
@@ -153,6 +160,8 @@ export function createSafeCashoutPlan(params: {
     inputAsset: params.route.inputAsset,
     sellAsset: params.route.sellAsset,
     requiresSwap: params.route.requiresSwap,
+    inputAmountAtomic: inputAtomic,
+    swapAmountConfirmedByUser: params.swapAmountConfirmedByUser ?? !params.route.requiresSwap,
     totalSellAmountAtomic: totalAtomic,
     totalSellAmount: totalHuman,
     probeAmountAtomic: probeCalc.probeAmountAtomic,

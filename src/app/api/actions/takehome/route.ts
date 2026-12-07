@@ -2,7 +2,11 @@ import { NextResponse } from 'next/server';
 import { evaluateCashoutRoutes } from '@/core/calculator';
 import { FIAT_CORRIDORS, getOffRampsForFiat } from '@/core/offramp-registry';
 import type { CashoutAsset, FiatCode } from '@/core/types';
-import { ACTIONS_CORS_HEADERS, strictQuoteInputSchema } from '@/server/actions-headers';
+import {
+  ACTIONS_CORS_HEADERS,
+  hasUnexpectedActionQueryParams,
+  strictQuoteInputSchema,
+} from '@/server/actions-headers';
 import { getMarketSnapshot } from '@/server/coingecko';
 import { getNeededSwapQuotes } from '@/server/jupiter';
 import { checkRateLimit, getClientIp } from '@/server/rate-limit';
@@ -15,7 +19,7 @@ export async function OPTIONS(): Promise<NextResponse> {
 
 /**
  * Solana Actions v2.4.2 GET metadata endpoint.
- * Intentionally carries zero PII or personal deposit addresses in public Blink URLs.
+ * Strictly rejects unexpected query parameters (prevents PII or arbitrary inputs) and non-decimal amounts.
  */
 export async function GET(request: Request): Promise<NextResponse> {
   const ip = getClientIp(request);
@@ -28,14 +32,18 @@ export async function GET(request: Request): Promise<NextResponse> {
   }
 
   const url = new URL(request.url);
-  const hasExplicitParams =
-    url.searchParams.has('fiat') || url.searchParams.has('asset') || url.searchParams.has('amount');
+  if (hasUnexpectedActionQueryParams(url.searchParams)) {
+    return NextResponse.json(
+      { message: 'Unexpected query parameters. Only fiat, asset, and amount are permitted.' },
+      { status: 400, headers: ACTIONS_CORS_HEADERS },
+    );
+  }
 
   let fiat: FiatCode = 'EUR';
   let asset: CashoutAsset = 'USDC';
-  let amount = 500;
+  let amountStr = '500';
 
-  if (hasExplicitParams) {
+  if (url.searchParams.size > 0) {
     const parsed = strictQuoteInputSchema.safeParse({
       fiat: (url.searchParams.get('fiat') ?? 'EUR').toUpperCase(),
       asset: (url.searchParams.get('asset') ?? 'USDC').toUpperCase(),
@@ -43,15 +51,16 @@ export async function GET(request: Request): Promise<NextResponse> {
     });
     if (!parsed.success) {
       return NextResponse.json(
-        { message: 'Invalid query parameters. Specify supported fiat, asset (USDC/USDT/SOL), and positive amount.' },
+        { message: parsed.error.issues[0]?.message ?? 'Invalid query parameters.' },
         { status: 400, headers: ACTIONS_CORS_HEADERS },
       );
     }
     fiat = parsed.data.fiat;
     asset = parsed.data.asset;
-    amount = parsed.data.amount;
+    amountStr = parsed.data.amount;
   }
 
+  const amount = Number(amountStr);
   const routes = getOffRampsForFiat(fiat);
   const sellAssets = routes
     .filter((r) => !(asset !== 'SOL' && r.sellAsset === 'SOL'))
@@ -79,13 +88,13 @@ export async function GET(request: Request): Promise<NextResponse> {
   const description =
     best && best.breakdown
       ? `${receipt.summary.headline} Indicative only — powered by live CoinGecko orderbook depth & spreads.`
-      : `No verified Solana off-ramp currently passes all safety checks for ${amount} ${asset} -> ${fiat}. Open TakeHome to inspect quarantined orderbook traps.`;
+      : `No verified Solana off-ramp currently passes all safety checks for ${amountStr} ${asset} -> ${fiat}. Open TakeHome to inspect quarantined orderbook traps.`;
 
   return NextResponse.json(
     {
       type: 'action',
       icon: `${origin}/icon.svg`,
-      title: `TakeHome — Cash Out ${amount} ${asset} to ${corridor.name} (${fiat})`,
+      title: `TakeHome — Cash Out ${amountStr} ${asset} to ${corridor.name} (${fiat})`,
       description,
       label: 'Compare & Safe Cashout',
       links: {
@@ -95,7 +104,7 @@ export async function GET(request: Request): Promise<NextResponse> {
             label: best
               ? `Open Safe Cashout Plan (${best.exchangeName})`
               : `Inspect ${fiat} Traps in TakeHome`,
-            href: `${origin}/api/actions/takehome?fiat=${fiat}&asset=${asset}&amount=${amount}`,
+            href: `${origin}/api/actions/takehome?fiat=${fiat}&asset=${asset}&amount=${amountStr}`,
           },
           {
             type: 'external-link',
@@ -145,7 +154,7 @@ export async function GET(request: Request): Promise<NextResponse> {
 
 /**
  * Solana Actions v2.4.2 POST handler returning a strictly validated `external-link` response.
- * Rejects unvalidated or non-numeric query parameters (prevents PII reflection in URLs).
+ * Rejects extra unknown query params, hex/scientific notation, and non-numeric strings with HTTP 400.
  */
 export async function POST(request: Request): Promise<NextResponse> {
   const ip = getClientIp(request);
@@ -158,6 +167,13 @@ export async function POST(request: Request): Promise<NextResponse> {
   }
 
   const url = new URL(request.url);
+  if (hasUnexpectedActionQueryParams(url.searchParams)) {
+    return NextResponse.json(
+      { message: 'Unexpected query parameters. Only fiat, asset, and amount are permitted.' },
+      { status: 400, headers: ACTIONS_CORS_HEADERS },
+    );
+  }
+
   const parsed = strictQuoteInputSchema.safeParse({
     fiat: (url.searchParams.get('fiat') ?? 'EUR').toUpperCase(),
     asset: (url.searchParams.get('asset') ?? 'USDC').toUpperCase(),
@@ -166,7 +182,7 @@ export async function POST(request: Request): Promise<NextResponse> {
 
   if (!parsed.success) {
     return NextResponse.json(
-      { message: 'Invalid cashout parameters. Provide valid fiat, asset, and positive numeric amount.' },
+      { message: parsed.error.issues[0]?.message ?? 'Invalid cashout parameters.' },
       { status: 400, headers: ACTIONS_CORS_HEADERS },
     );
   }

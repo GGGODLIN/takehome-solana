@@ -530,6 +530,9 @@ export function replayQuoteReceipt(receipt: QuoteReceipt): ReplayCheckResult {
     quoteId: receipt.quoteId,
   });
 
+  if (recomputed.marketStale !== receipt.marketStale) {
+    mismatches.push(`marketStale mismatch: expected ${String(receipt.marketStale)}, got ${String(recomputed.marketStale)}`);
+  }
   if (recomputed.summary.bestRouteKey !== receipt.summary.bestRouteKey) {
     mismatches.push(
       `bestRouteKey mismatch: expected ${receipt.summary.bestRouteKey}, got ${recomputed.summary.bestRouteKey}`,
@@ -548,6 +551,19 @@ export function replayQuoteReceipt(receipt: QuoteReceipt): ReplayCheckResult {
   if (recomputed.summary.spreadSavingsLocal !== receipt.summary.spreadSavingsLocal) {
     mismatches.push(
       `spreadSavingsLocal mismatch: expected ${receipt.summary.spreadSavingsLocal}, got ${recomputed.summary.spreadSavingsLocal}`,
+    );
+  }
+  if (recomputed.summary.bestSwapVsDirectSavingsLocal !== receipt.summary.bestSwapVsDirectSavingsLocal) {
+    mismatches.push(
+      `bestSwapVsDirectSavingsLocal mismatch: expected ${receipt.summary.bestSwapVsDirectSavingsLocal}, got ${recomputed.summary.bestSwapVsDirectSavingsLocal}`,
+    );
+  }
+  if (recomputed.summary.rankedCount !== receipt.summary.rankedCount) {
+    mismatches.push(`rankedCount mismatch: expected ${receipt.summary.rankedCount}, got ${recomputed.summary.rankedCount}`);
+  }
+  if (recomputed.summary.quarantinedCount !== receipt.summary.quarantinedCount) {
+    mismatches.push(
+      `quarantinedCount mismatch: expected ${receipt.summary.quarantinedCount}, got ${recomputed.summary.quarantinedCount}`,
     );
   }
   if (recomputed.summary.totalConsideredRoutes !== receipt.summary.totalConsideredRoutes) {
@@ -570,6 +586,16 @@ export function replayQuoteReceipt(receipt: QuoteReceipt): ReplayCheckResult {
       if (exp.routeKey !== got.routeKey || exp.exchangeId !== got.exchangeId || exp.requiresSwap !== got.requiresSwap) {
         mismatches.push(`ranked[${i}] identity mismatch: expected ${exp.routeKey}, got ${got.routeKey}`);
         continue;
+      }
+      if (exp.savingsVsWorstLocal !== got.savingsVsWorstLocal) {
+        mismatches.push(
+          `ranked[${i}] (${exp.routeKey}).savingsVsWorstLocal mismatch: expected ${exp.savingsVsWorstLocal}, got ${got.savingsVsWorstLocal}`,
+        );
+      }
+      if (exp.savingsVsBestDirectSolLocal !== got.savingsVsBestDirectSolLocal) {
+        mismatches.push(
+          `ranked[${i}] (${exp.routeKey}).savingsVsBestDirectSolLocal mismatch: expected ${exp.savingsVsBestDirectSolLocal}, got ${got.savingsVsBestDirectSolLocal}`,
+        );
       }
       const eb = exp.breakdown;
       const gb = got.breakdown;

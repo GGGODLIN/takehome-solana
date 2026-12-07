@@ -1,4 +1,6 @@
 import { z } from 'zod';
+import { CASHOUT_ASSETS } from '../core/offramp-registry';
+import { parseDecimalToAtomic } from '../core/solana-pay';
 
 /**
  * Solana Actions v2.4.2 CORS headers (officially supports `external-link` actions & responses
@@ -15,9 +17,49 @@ export const ACTIONS_CORS_HEADERS: Record<string, string> = {
   'Cache-Control': 'no-store',
 };
 
-export const strictQuoteInputSchema = z.object({
-  fiat: z.enum(['EUR', 'TWD', 'GBP', 'USD', 'BRL', 'TRY', 'AUD', 'INR']),
-  asset: z.enum(['USDC', 'USDT', 'SOL']),
-  amount: z.coerce.number().finite().positive().max(1_000_000),
-  region: z.string().trim().min(2).max(16).optional(),
-});
+const STRICT_DECIMAL_RE = /^\d+(\.\d+)?$/;
+
+export const strictQuoteInputSchema = z
+  .object({
+    fiat: z.enum(['EUR', 'TWD', 'GBP', 'USD', 'BRL', 'TRY', 'AUD', 'INR']),
+    asset: z.enum(['USDC', 'USDT', 'SOL']),
+    amount: z
+      .string()
+      .trim()
+      .regex(STRICT_DECIMAL_RE, 'Amount must be a plain positive decimal number.'),
+    region: z.string().trim().min(2).max(16).optional(),
+  })
+  .superRefine((val, ctx) => {
+    const decimals = CASHOUT_ASSETS[val.asset].decimals;
+    const atomic = parseDecimalToAtomic(val.amount, decimals);
+    if (atomic === null) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['amount'],
+        message: `Amount must be positive and within ${decimals} decimal places for ${val.asset}.`,
+      });
+      return;
+    }
+    const asNum = Number(val.amount);
+    if (!Number.isFinite(asNum) || asNum <= 0 || asNum > 1_000_000) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['amount'],
+        message: 'Amount must be between 0 and 1,000,000.',
+      });
+    }
+  });
+
+const ALLOWED_ACTION_QUERY_KEYS = new Set(['fiat', 'asset', 'amount']);
+
+/**
+ * Rejects any unexpected query parameters (prevents PII or arbitrary parameters from being accepted).
+ */
+export function hasUnexpectedActionQueryParams(searchParams: URLSearchParams): boolean {
+  for (const key of searchParams.keys()) {
+    if (!ALLOWED_ACTION_QUERY_KEYS.has(key)) {
+      return true;
+    }
+  }
+  return false;
+}

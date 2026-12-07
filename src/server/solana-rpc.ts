@@ -1,4 +1,4 @@
-import { Connection, PublicKey, type ParsedInstruction, type PartiallyDecodedInstruction } from '@solana/web3.js';
+import { Connection, PublicKey, type VersionedTransactionResponse } from '@solana/web3.js';
 import { CASHOUT_ASSETS } from '../core/offramp-registry';
 import {
   formatAtomicToDecimal,
@@ -41,6 +41,24 @@ function floorAtomicToNumber(atomic: bigint, decimals: number, displayDecimals: 
   const scale = 10n ** BigInt(trim);
   const flooredAtomic = (atomic / scale) * scale;
   return Number(formatAtomicToDecimal(flooredAtomic, decimals));
+}
+
+function readU32LE(bytes: Uint8Array, offset: number): number {
+  return (
+    (bytes[offset]! |
+      (bytes[offset + 1]! << 8) |
+      (bytes[offset + 2]! << 16) |
+      (bytes[offset + 3]! << 24)) >>>
+    0
+  );
+}
+
+function readU64LE(bytes: Uint8Array, offset: number): bigint {
+  let out = 0n;
+  for (let i = 0; i < 8; i++) {
+    out |= BigInt(bytes[offset + i]!) << BigInt(i * 8);
+  }
+  return out;
 }
 
 export interface WalletBalancesResult {
@@ -106,67 +124,96 @@ export async function fetchWalletBalances(walletAddress: string): Promise<Wallet
   };
 }
 
-function extractParsedTransfers(
-  instructions: Array<ParsedInstruction | PartiallyDecodedInstruction>,
-  accountKeysMeta: Array<{ pubkey: PublicKey; signer: boolean; writable: boolean }>,
+/**
+ * Decodes compiled transfer instructions directly from `VersionedTransactionResponse`, extracting
+ * the EXACT read-only non-signer reference keys attached to EACH specific payment instruction per
+ * Solana Pay Specification §Reference (never leaking unrelated tx-level keys!).
+ */
+function extractCompiledTransfers(
+  tx: VersionedTransactionResponse,
+  accountKeys: string[],
   postTokenBalances: Array<{ accountIndex: number; mint: string; owner?: string }>,
 ): ParsedTransferInstruction[] {
-  const readonlyNonSigners = new Set(
-    accountKeysMeta.filter((a) => !a.signer && !a.writable).map((a) => a.pubkey.toBase58()),
-  );
+  const message = tx.transaction.message;
   const keyToTokenMeta = new Map<string, { mint: string; owner: string | null }>();
   for (const b of postTokenBalances) {
-    const k = accountKeysMeta[b.accountIndex]?.pubkey.toBase58();
+    const k = accountKeys[b.accountIndex];
     if (k) {
       keyToTokenMeta.set(k, { mint: b.mint, owner: b.owner ?? null });
     }
   }
 
+  const isReadonlyNonSigner = (idx: number): boolean =>
+    !message.isAccountSigner(idx) && !message.isAccountWritable(idx);
+
   const out: ParsedTransferInstruction[] = [];
-  for (const ix of instructions) {
-    if (!('parsed' in ix) || !ix.parsed || typeof ix.parsed !== 'object') continue;
-    const parsedObj = ix.parsed as { type?: string; info?: Record<string, unknown> };
-    const info = parsedObj.info;
-    if (!info) continue;
+  for (const ix of message.compiledInstructions) {
+    const programId = accountKeys[ix.programIdIndex];
+    const data = ix.data;
+    const keys = ix.accountKeyIndexes;
 
-    // Collect read-only non-signer reference keys present in the transaction
-    const refs = Array.from(readonlyNonSigners);
-
-    if (ix.programId.toBase58() === SYSTEM_PROGRAM_ID && parsedObj.type === 'transfer') {
-      const destination = typeof info.destination === 'string' ? info.destination : '';
-      const lamports = info.lamports;
-      if (destination && typeof lamports === 'number' && Number.isSafeInteger(lamports) && lamports > 0) {
+    if (programId === SYSTEM_PROGRAM_ID && data.length >= 12 && readU32LE(data, 0) === 2 && keys.length >= 2) {
+      // SystemProgram.transfer: [0]=from, [1]=to, [2..]=Solana Pay references
+      const destKey = accountKeys[keys[1]!];
+      const lamports = readU64LE(data, 4);
+      const refs = keys
+        .slice(2)
+        .filter((idx) => isReadonlyNonSigner(idx))
+        .map((idx) => accountKeys[idx])
+        .filter((k): k is string => Boolean(k));
+      if (destKey && lamports > 0n) {
         out.push({
           kind: 'system-transfer',
-          destination,
-          destinationOwner: destination,
+          destination: destKey,
+          destinationOwner: destKey,
           mint: null,
-          amountAtomic: BigInt(lamports).toString(),
+          amountAtomic: lamports.toString(),
           readonlyReferenceKeys: refs,
         });
       }
-    } else if (
-      ix.programId.equals(TOKEN_PROGRAM_ID) &&
-      (parsedObj.type === 'transfer' || parsedObj.type === 'transferChecked')
-    ) {
-      const destination = typeof info.destination === 'string' ? info.destination : '';
-      const rawAmount =
-        typeof info.amount === 'string'
-          ? info.amount
-          : typeof (info.tokenAmount as { amount?: unknown } | undefined)?.amount === 'string'
-            ? ((info.tokenAmount as { amount: string }).amount)
-            : '';
-      const tokenMeta = keyToTokenMeta.get(destination);
-      const mint = typeof info.mint === 'string' ? info.mint : tokenMeta?.mint ?? null;
-      if (destination && /^\d+$/.test(rawAmount) && mint) {
-        out.push({
-          kind: 'spl-transfer',
-          destination,
-          destinationOwner: tokenMeta?.owner ?? null,
-          mint,
-          amountAtomic: rawAmount,
-          readonlyReferenceKeys: refs,
-        });
+    } else if (programId === TOKEN_PROGRAM_ID.toBase58() && data.length >= 9) {
+      const tag = data[0];
+      if (tag === 3 && keys.length >= 3) {
+        // SPL Token Transfer: [0]=source, [1]=destination, [2]=owner, [3..]=references
+        const destKey = accountKeys[keys[1]!];
+        const amount = readU64LE(data, 1);
+        const tokenMeta = destKey ? keyToTokenMeta.get(destKey) : undefined;
+        const refs = keys
+          .slice(3)
+          .filter((idx) => isReadonlyNonSigner(idx))
+          .map((idx) => accountKeys[idx])
+          .filter((k): k is string => Boolean(k));
+        if (destKey && amount > 0n && tokenMeta?.mint) {
+          out.push({
+            kind: 'spl-transfer',
+            destination: destKey,
+            destinationOwner: tokenMeta.owner,
+            mint: tokenMeta.mint,
+            amountAtomic: amount.toString(),
+            readonlyReferenceKeys: refs,
+          });
+        }
+      } else if (tag === 12 && data.length >= 10 && keys.length >= 4) {
+        // SPL Token TransferChecked: [0]=source, [1]=mint, [2]=destination, [3]=owner, [4..]=references
+        const mintKey = accountKeys[keys[1]!];
+        const destKey = accountKeys[keys[2]!];
+        const amount = readU64LE(data, 1);
+        const tokenMeta = destKey ? keyToTokenMeta.get(destKey) : undefined;
+        const refs = keys
+          .slice(4)
+          .filter((idx) => isReadonlyNonSigner(idx))
+          .map((idx) => accountKeys[idx])
+          .filter((k): k is string => Boolean(k));
+        if (destKey && mintKey && amount > 0n) {
+          out.push({
+            kind: 'spl-transfer',
+            destination: destKey,
+            destinationOwner: tokenMeta?.owner ?? null,
+            mint: mintKey,
+            amountAtomic: amount.toString(),
+            readonlyReferenceKeys: refs,
+          });
+        }
       }
     }
   }
@@ -174,9 +221,9 @@ function extractParsedTransfers(
 }
 
 /**
- * Paginates `getSignaturesForAddress` under `reference`, fetches finalized transaction details
- * with bounded concurrency, derives the exact recipient ATA for SPL tokens, and delegates to the
- * pure fail-closed `verifyProbeTransactions()` checker.
+ * Paginates `getSignaturesForAddress` under `reference`, fetches finalized raw transactions
+ * with bounded concurrency, decodes exact per-instruction reference keys, derives exact recipient
+ * ATA for SPL tokens, and delegates to the pure fail-closed `verifyProbeTransactions()` checker.
  */
 export async function verifyOnChainProbe(params: {
   recipient: string;
@@ -215,7 +262,6 @@ export async function verifyOnChainProbe(params: {
         ? null
         : deriveAssociatedTokenAddress(recipientPubkey, new PublicKey(assetMeta.mint)).toBase58();
 
-    // Paginate signatures up to bounded cap; if cap hit with full page, flag searchIncomplete!
     const allSignatures: Awaited<ReturnType<Connection['getSignaturesForAddress']>> = [];
     let before: string | undefined;
     let searchIncomplete = false;
@@ -248,26 +294,18 @@ export async function verifyOnChainProbe(params: {
 
     const candidates: ParsedSolanaTxForVerification[] = [];
 
-    // Fetch parsed transactions with bounded concurrency
     for (let i = 0; i < allSignatures.length; i += TX_FETCH_CONCURRENCY) {
       const slice = allSignatures.slice(i, i + TX_FETCH_CONCURRENCY);
       const fetched = await Promise.all(
         slice.map(async (sigInfo) => {
           if (sigInfo.confirmationStatus !== 'finalized') {
-            return {
-              kind: 'unfinalized' as const,
-              sigInfo,
-            };
+            return { kind: 'unfinalized' as const, sigInfo };
           }
-          const tx = await connection.getParsedTransaction(sigInfo.signature, {
+          const tx = await connection.getTransaction(sigInfo.signature, {
             maxSupportedTransactionVersion: 0,
             commitment: 'finalized',
           });
-          return {
-            kind: 'finalized' as const,
-            sigInfo,
-            tx,
-          };
+          return { kind: 'finalized' as const, sigInfo, tx };
         }),
       );
 
@@ -283,19 +321,26 @@ export async function verifyOnChainProbe(params: {
             postBalances: [],
             preTokenBalances: [],
             postTokenBalances: [],
+            parsedTransfers: [],
           });
           continue;
         }
 
         const tx = item.tx;
         if (!tx || !tx.meta) {
-          // A finalized signature under this reference could not be loaded -> fail closed!
           searchIncomplete = true;
           continue;
         }
 
-        const accountKeysMeta = tx.transaction.message.accountKeys;
-        const accountKeys = accountKeysMeta.map((k) => k.pubkey.toBase58());
+        const loaded = tx.transaction.message.getAccountKeys({
+          accountKeysFromLookups: tx.meta.loadedAddresses,
+        });
+        const accountKeys: string[] = [];
+        for (let k = 0; k < loaded.length; k++) {
+          const pk = loaded.get(k);
+          accountKeys.push(pk ? pk.toBase58() : '');
+        }
+
         const postTokenBalances = (tx.meta.postTokenBalances ?? []).map((b) => ({
           accountIndex: b.accountIndex,
           mint: b.mint,
@@ -306,17 +351,12 @@ export async function verifyOnChainProbe(params: {
           },
         }));
 
-        const parsedTransfers = extractParsedTransfers(
-          tx.transaction.message.instructions,
-          accountKeysMeta,
-          postTokenBalances,
-        );
+        const parsedTransfers = extractCompiledTransfers(tx, accountKeys, postTokenBalances);
 
         candidates.push({
           signature: item.sigInfo.signature,
           slot: tx.slot,
           confirmationStatus: 'finalized',
-          // Never normalize undefined -> null!
           metaErr: tx.meta.err === undefined ? { indeterminate: true } : tx.meta.err,
           accountKeys,
           preBalances: tx.meta.preBalances,
