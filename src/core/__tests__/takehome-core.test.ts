@@ -14,6 +14,7 @@ import {
   getOffRampById,
   isRemainderUnlocked,
   isValidSolanaAddress,
+  LEGACY_V3_MAP_KEY,
   loadLegacySwapPlanForRoute,
   loadPlansMapFromStorage,
   markRemainderCompleted,
@@ -21,6 +22,7 @@ import {
   parseDecimalToAtomic,
   replayQuoteReceipt,
   savePlanToStorage,
+  selectPreferredPlan,
   STORAGE_MAP_KEY,
   toAtomicUnits,
   updateDepositAddressAndResetProbe,
@@ -917,29 +919,67 @@ describe('TakeHome R4 regression suite — plan storage, quote matching, shared 
     delete legacyV2Swap.inputAmountAtomic;
     delete legacyV2Swap.swapAmountConfirmedByUser;
 
-    // Simulate a tainted copy previously migrated into STORAGE_MAP_KEY by R5 (inputAmountAtomic === totalSellAmountAtomic)
+    // Simulate a tainted copy previously migrated into legacy v3 map by R5 (inputAmountAtomic === totalSellAmountAtomic)
     const taintedV3Copy = {
       ...v3SwapUnlocked,
       inputAmountAtomic: v3SwapUnlocked.totalSellAmountAtomic, // "300000000" colliding with 0.3 SOL!
     };
 
+    // Even when an older tab later OVERWRITES takehome_safe_cashout_plan_v2 with a completely different plan,
+    // the tainted legacy v3 map entry MUST STILL be rejected from active payable plans!
+    const otherDirectV2 = {
+      ...legacyV2Swap,
+      planId: 'plan-other-overwritten-v2',
+      routeKey: 'kraken_usdc_eur',
+      offRampId: 'kraken_usdc_eur',
+      inputAsset: 'USDC',
+      sellAsset: 'USDC',
+      requiresSwap: false,
+      totalSellAmountAtomic: '500000000',
+      totalSellAmount: 500,
+      probeReference: 'OtherRef11111111111111111111111111111111111',
+    };
+
     const storage = createMemoryStorage({
-      takehome_safe_cashout_plan_v2: JSON.stringify(legacyV2Swap),
-      [STORAGE_MAP_KEY]: JSON.stringify({
+      takehome_safe_cashout_plan_v2: JSON.stringify(otherDirectV2),
+      [LEGACY_V3_MAP_KEY]: JSON.stringify({
         [buildPlanStorageKey(swapRoute.routeKey, '300000000')]: taintedV3Copy,
       }),
     });
 
-    // MUST reject BOTH raw v2 swap key AND previously migrated tainted v3 map copy for 0.3 SOL (300000000 lamports)
+    // MUST reject tainted legacy v3 map copy for 0.3 SOL (300000000 lamports) even after v2 key was overwritten!
     const activeMap = loadPlansMapFromStorage(storage);
     expect(activeMap[buildPlanStorageKey(swapRoute.routeKey, '300000000')]).toBeUndefined();
-    expect(Object.keys(activeMap)).toHaveLength(0);
+    expect(activeMap[buildPlanStorageKey('kraken_usdc_eur', '500000000')]?.planId).toBe('plan-other-overwritten-v2');
 
-    // Historical record MUST still be preserved and readable in read-only mode
+    // Historical tainted swap record MUST still be surfaced read-only
     const archived = loadLegacySwapPlanForRoute(storage, swapRoute.routeKey);
     expect(archived?.probeReference).toBe(PROBE_REF);
     expect(archived?.totalSellAmount).toBe(300);
     expect(archived?.swapCompleted).toBe(true);
+
+    // When localStorage.setItem throws QuotaExceededError after marking completion, in-memory completed plan
+    // MUST win over stale unlocked disk record on same-route re-quote (prevents double payment!)
+    const completedInMemory = markRemainderCompleted(v3SwapUnlocked, null, '2026-12-07T03:05:00.000Z');
+    const readOnlyQuotaStorage: StorageLike = {
+      getItem: (k: string) =>
+        k === STORAGE_MAP_KEY
+          ? JSON.stringify({
+              [buildPlanStorageKey(swapRoute.routeKey, '3000000000')]: v3SwapUnlocked,
+            })
+          : null,
+      setItem: () => {
+        throw new Error('QuotaExceededError');
+      },
+    };
+    savePlanToStorage(readOnlyQuotaStorage, completedInMemory); // fails silently on QuotaExceededError
+    const diskStale = loadPlansMapFromStorage(readOnlyQuotaStorage)[
+      buildPlanStorageKey(swapRoute.routeKey, '3000000000')
+    ]!;
+    expect(diskStale.remainderCompletedAt).toBeNull();
+    const chosen = selectPreferredPlan(completedInMemory, diskStale);
+    expect(chosen?.remainderCompletedAt).toBe('2026-12-07T03:05:00.000Z');
+    expect(isRemainderUnlocked(chosen!)).toBe(false);
 
     // Unconfirmed walkthrough swap plan MUST preserve identity across live re-quotes on the same inputAmountAtomic
     const walkthroughPending = createSafeCashoutPlan({

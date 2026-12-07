@@ -36,6 +36,7 @@ import {
   markRemainderCompleted,
   parseDecimalToAtomic,
   savePlanToStorage,
+  selectPreferredPlan,
   updateDepositAddressAndResetProbe,
   type LegacySwapPlanRecord,
   type MarketSnapshot,
@@ -156,7 +157,10 @@ export function SafeCashoutStepper({
 
     const plansMap = loadPlansMapFromStorage(storage);
     const storageKey = buildPlanStorageKey(route.routeKey, inputAmountAtomic);
-    const candidate = plansMap[storageKey] ?? memoryPlansRef.current[storageKey] ?? null;
+    const candidate = selectPreferredPlan(
+      memoryPlansRef.current[storageKey] ?? null,
+      plansMap[storageKey] ?? null,
+    );
     const restored = doesPlanMatchQuote(candidate, route, inputAmountAtomic, estimatedSellAtomic) ? candidate : null;
 
     if (restored) {
