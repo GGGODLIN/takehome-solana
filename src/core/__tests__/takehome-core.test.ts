@@ -2190,16 +2190,20 @@ describe('TakeHome R4 regression suite — plan storage, quote matching, shared 
       const revDone1108 = { ...completedAt1108, probeReference: revRef };
       const revAmb1120 = { ...ambiguousLater, probeReference: revRef };
       let injectedCompletion = false;
+      let v4Reads = 0;
       const revInterleavedStorage: StorageLike = {
         getItem: (k) => {
           const val = k in revRaw ? revRaw[k]! : null;
+          if (k === 'takehome_safe_cashout_plans_v4') {
+            v4Reads += 1;
+          }
           if (
             hookPoint === 'after_precheck_get' &&
             !injectedCompletion &&
-            k === `takehome_safe_cashout_plans_v4` &&
-            Object.keys(revRaw).length === 0
+            k === 'takehome_safe_cashout_plans_v4' &&
+            v4Reads === 2
           ) {
-            // Wait until `getCompletedFlowTimestamp` pre-check reads legacy v4 map
+            // 2nd v4 read is the final read inside `getCompletedFlowTimestamp` pre-check!
             injectedCompletion = true;
             savePlanToStorage(directRevStorage, revDone1108);
           }
@@ -2390,5 +2394,323 @@ describe('TakeHome R4 regression suite — plan storage, quote matching, shared 
       loadPlansMapFromStorage(interleavedPtrStorage)[buildPlanStorageKey(swapRoute.routeKey, '3000000000')]
         ?.probeReference,
     ).toBe(racePtrRefB);
+  });
+
+  it('seals R19 terminal ordering, cross-runtime orphan leaf reload, 513-item batch harvest, session-tombstone mid-resolver AMBIGUOUS, and same-ms cross-runtime birth order', async () => {
+    const market = makeMarket([
+      makeTicker({
+        exchangeId: 'okex',
+        exchangeName: 'OKX',
+        coinId: 'usd-coin',
+        base: 'USDC',
+        target: 'EUR',
+        last: 0.925,
+        bidAskSpreadPct: 0.04,
+        costToMoveDownUsd: 500_000,
+      }),
+    ]);
+    const swap3Sol: JupiterSwapQuote = {
+      inputAsset: 'SOL',
+      outputAsset: 'USDC',
+      inputMint: CASHOUT_ASSETS.SOL.mint,
+      outputMint: CASHOUT_ASSETS.USDC.mint,
+      inAmountAtomic: '3000000000',
+      outAmountAtomic: '300000000',
+      otherAmountThresholdAtomic: '298500000',
+      priceImpactPct: 0.01,
+      slippageBps: 50,
+      contextSlot: 310_000_000,
+      fetchedAt: MOCK_NOW,
+      source: 'live-jupiter',
+    };
+    const receipt = evaluateCashoutRoutes({
+      fiat: 'EUR',
+      inputAsset: 'SOL',
+      inputAmount: 3,
+      userRegion: 'EEA',
+      market,
+      swapQuotes: [swap3Sol],
+      nowIso: MOCK_NOW,
+    });
+    const swapRoute = receipt.rankedRoutes[0]!;
+    const DEPOSIT_ADDR = 'vines1vzrYbzLMRdu58ou5XTby4qAqVRLmqo36NKPTg';
+    const baseA = createSafeCashoutPlan({
+      planId: 'plan-r19-a',
+      mode: 'real',
+      route: swapRoute,
+      inputAmount: 3,
+      swapAmountConfirmedByUser: true,
+      totalSellAmount: 300,
+      depositAddress: DEPOSIT_ADDR,
+      probeReference: '5ZWj7a1f8tWkjBESHKgrLmXshuXxqeY9SYcfbshpAqPG',
+      remainderReference: '6dM4Tq2xY7kLp9vN3rW8sB1cH5jF4gD2zQ9aE7mK3pRx',
+      nowIso: '2026-12-07T11:00:00.000Z',
+    });
+    const verifiedA = applyOnChainProbeResult(
+      { ...baseA, swapCompleted: true },
+      {
+        status: 'ONCHAIN_VERIFIED_AWAITING_CREDIT',
+        signature: 'SigR19A1111111111111111111111111111111111111111111111111111111111111111111111111111111',
+        slot: 310_000_101,
+        detail: 'Verified R19',
+        checkedAt: '2026-12-07T11:01:00.000Z',
+      },
+    );
+    const ambA = applyOnChainProbeResult(verifiedA, {
+      status: 'AMBIGUOUS',
+      signature: null,
+      slot: null,
+      detail: 'Duplicate probe detected before completion',
+      checkedAt: '2026-12-07T11:02:00.000Z',
+    });
+    const doneA = markRemainderCompleted(
+      attestExchangeCreditReceived(verifiedA, '2026-12-07T11:07:00.000Z'),
+      'RemSigR19A1111111111111111111111111111111111111111111111111111111111111111111111111111',
+      '2026-12-07T11:08:00.000Z',
+    );
+
+    // 1a. R19 High #1a: `AMBIGUOUS` lands FIRST (`raw[ambKey] = v`), and before `setItem(ambKey)` returns,
+    // first completion shard lands (`raw[doneShard] = '11:08'`). MUST remain AMBIGUOUS (NOT COMPLETED)!
+    const postHookRaw: Record<string, string> = {};
+    let postHookInjected = false;
+    const postHookStorage: StorageLike = {
+      getItem: (k) => (k in postHookRaw ? postHookRaw[k]! : null),
+      setItem: (k, v) => {
+        postHookRaw[k] = v;
+        if (!postHookInjected && k === `takehome_fact_ambiguous_v1:${baseA.probeReference}`) {
+          postHookInjected = true;
+          postHookRaw[`takehome_fact_done_ts_v1:${baseA.probeReference}:8`] = '2026-12-07T11:08:00.000Z';
+        }
+      },
+      get length() {
+        return Object.keys(postHookRaw).length;
+      },
+      key: (i) => Object.keys(postHookRaw)[i] ?? null,
+    };
+    const postHookRes = savePlanToStorage(postHookStorage, ambA);
+    expect(postHookRes.probeStatus).toBe('AMBIGUOUS');
+    expect(postHookRes.remainderCompletedAt).toBeNull();
+    expect(getCompletedFlowTimestamp(postHookStorage, baseA.probeReference)).toBeNull();
+    expect(
+      loadPlanForReference(postHookStorage, swapRoute.routeKey, '3000000000', baseA.probeReference, undefined, baseA)
+        ?.probeStatus,
+    ).toBe('AMBIGUOUS');
+
+    // 1b. R19 High #1b: Quota ONLY allows `takehome_first_terminal_v1:` while ALL completion data keys fail quota ->
+    // MUST NOT write phantom `'COMPLETED'`, and after quota recovers `savePlanToStorage(ambA)` MUST persist AMBIGUOUS!
+    const phantomRef = '9m5kFDqgpf7Ckzbox91RYcADqcmvxW4MmuNvroD5H2r9';
+    const phantomRaw: Record<string, string> = {};
+    let onlyAllowTerminalMarker = true;
+    const phantomQuotaStorage: StorageLike = {
+      getItem: (k) => (k in phantomRaw ? phantomRaw[k]! : null),
+      setItem: (k, v) => {
+        if (onlyAllowTerminalMarker && !k.startsWith('takehome_first_terminal_v1:')) {
+          throw new Error('QuotaExceededError');
+        }
+        phantomRaw[k] = v;
+      },
+      get length() {
+        return Object.keys(phantomRaw).length;
+      },
+      key: (i) => Object.keys(phantomRaw)[i] ?? null,
+    };
+    savePlanToStorage(phantomQuotaStorage, { ...baseA, probeReference: phantomRef });
+    savePlanToStorage(phantomQuotaStorage, { ...doneA, probeReference: phantomRef });
+    expect(phantomRaw[`takehome_first_terminal_v1:${phantomRef}`]).toBeUndefined();
+    onlyAllowTerminalMarker = false;
+    savePlanToStorage(phantomQuotaStorage, { ...baseA, probeReference: phantomRef });
+    savePlanToStorage(phantomQuotaStorage, { ...ambA, probeReference: phantomRef });
+    expect(loadPlanForSlot(phantomQuotaStorage, swapRoute.routeKey, '3000000000')?.probeStatus).toBe('AMBIGUOUS');
+
+    // 2a. R19 High #2a: Runtime 1 writes leaf-only `:L:` at `11:08`; Runtime 2 writes full-branch + global receipt `11:40`;
+    // isolated Runtime 3 (`vi.resetModules()`) calls `loadCompletedPlanByRef` WITHOUT `hintSlot` -> MUST return `11:08`!
+    const crossRtRaw: Record<string, string> = {};
+    const crossRtRef = '4fabb111111111111111111111111111111111111111';
+    vi.resetModules();
+    const rt1 = await import('../plan-storage');
+    rt1.savePlanToStorage(
+      {
+        getItem: (k) => (k in crossRtRaw ? crossRtRaw[k]! : null),
+        setItem: (k, v) => {
+          if (!k.includes(':L:')) throw new Error('QuotaExceededError');
+          crossRtRaw[k] = v;
+        },
+      },
+      markRemainderCompleted(
+        attestExchangeCreditReceived(
+          applyOnChainProbeResult(
+            { ...baseA, probeReference: crossRtRef, swapCompleted: true },
+            {
+              status: 'ONCHAIN_VERIFIED_AWAITING_CREDIT',
+              signature: verifiedA.probeSignature,
+              slot: 310_000_101,
+              detail: 'RT1 11:08',
+              checkedAt: '2026-12-07T11:08:00.000Z',
+            },
+          ),
+          '2026-12-07T11:08:01.000Z',
+        ),
+        doneA.remainderSentSignature,
+        '2026-12-07T11:08:02.000Z',
+      ),
+    );
+    vi.resetModules();
+    const rt2 = await import('../plan-storage');
+    const fullCrossStorage: StorageLike = {
+      getItem: (k) => (k in crossRtRaw ? crossRtRaw[k]! : null),
+      setItem: (k, v) => {
+        crossRtRaw[k] = v;
+      },
+      get length() {
+        return Object.keys(crossRtRaw).length;
+      },
+      key: (i) => Object.keys(crossRtRaw)[i] ?? null,
+    };
+    rt2.savePlanToStorage(
+      fullCrossStorage,
+      markRemainderCompleted(
+        attestExchangeCreditReceived(
+          applyOnChainProbeResult(
+            { ...baseA, probeReference: crossRtRef, swapCompleted: true },
+            {
+              status: 'ONCHAIN_VERIFIED_AWAITING_CREDIT',
+              signature: verifiedA.probeSignature,
+              slot: 310_000_101,
+              detail: 'RT2 11:40',
+              checkedAt: '2026-12-07T11:40:00.000Z',
+            },
+          ),
+          '2026-12-07T11:40:01.000Z',
+        ),
+        null,
+        '2026-12-07T11:40:02.000Z',
+      ),
+    );
+    vi.resetModules();
+    const rt3 = await import('../plan-storage');
+    const rt3Loaded = rt3.loadCompletedPlanByRef(fullCrossStorage, crossRtRef)!;
+    expect(rt3Loaded.probeCheckedAt).toBe('2026-12-07T11:08:00.000Z');
+    expect(rt3Loaded.creditAttestedAt).toBe('2026-12-07T11:08:01.000Z');
+    expect(rt3Loaded.remainderCompletedAt).toBe('2026-12-07T11:08:02.000Z');
+
+    // 2b. R19 High #2b: 513 orphaned completion leaves on disk -> `loadCompletedFlowsFromStorage` returns ALL 513!
+    const batch513Raw: Record<string, string> = {};
+    const hexTs = Date.parse('2026-12-07T11:08:00.000Z').toString(16).padStart(12, '0');
+    for (let idx = 0; idx < 513; idx += 1) {
+      batch513Raw[`takehome_fact_done_ts_v1:RefBatch${idx}:L:${hexTs}`] = '2026-12-07T11:08:00.000Z';
+    }
+    const batch513Storage: StorageLike = {
+      getItem: (k) => (k in batch513Raw ? batch513Raw[k]! : null),
+      setItem: (k, v) => {
+        batch513Raw[k] = v;
+      },
+      get length() {
+        return Object.keys(batch513Raw).length;
+      },
+      key: (i) => Object.keys(batch513Raw)[i] ?? null,
+    };
+    const all513 = rt3.loadCompletedFlowsFromStorage(batch513Storage);
+    expect(Object.keys(all513).length).toBe(513);
+
+    // 3. R19 Medium #3: Flow A has NO disk draft, session `extraCompletedFlows` has completion timestamp, and AMBIGUOUS
+    // lands AFTER resolver's first check (during `getItem(takehome_completed_plan_v1:<ref>)`). FIRST query MUST return AMBIGUOUS!
+    const midResRef = '8fabb222222222222222222222222222222222222222';
+    const midResRaw: Record<string, string> = {};
+    let midResInjected = false;
+    const midResStorage: StorageLike = {
+      getItem: (k) => {
+        if (!midResInjected && k === `takehome_completed_plan_v1:${midResRef}`) {
+          midResInjected = true;
+          midResRaw[`takehome_fact_ambiguous_v1:${midResRef}`] = JSON.stringify({
+            checkedAt: '2026-12-07T11:09:00.000Z',
+            detail: 'Late AMBIGUOUS during global receipt lookup',
+          });
+        }
+        return k in midResRaw ? midResRaw[k]! : null;
+      },
+      setItem: (k, v) => {
+        midResRaw[k] = v;
+      },
+    };
+    const firstQueryRes = loadPlanForReference(
+      midResStorage,
+      swapRoute.routeKey,
+      '3000000000',
+      midResRef,
+      { [midResRef]: '2026-12-07T11:04:00.000Z' },
+      { ...baseA, probeReference: midResRef },
+    );
+    expect(firstQueryRes?.probeStatus).toBe('AMBIGUOUS');
+    expect(firstQueryRes?.remainderCompletedAt).toBeNull();
+
+    // 4a. R19 Medium #4a: Flow A (`11:00`) is in birth trie; Flow B (`11:20`) fails ONLY `takehome_slot_birth_v1:` writes
+    // while B's draft, birth record, and `activeRefKey = B` succeed -> active pointer and `loadPlanForSlot` MUST stay B!
+    const incTrieRaw: Record<string, string> = {};
+    let blockBirthTrie = false;
+    const incTrieStorage: StorageLike = {
+      getItem: (k) => (k in incTrieRaw ? incTrieRaw[k]! : null),
+      setItem: (k, v) => {
+        if (blockBirthTrie && k.startsWith('takehome_slot_birth_v1:')) {
+          throw new Error('QuotaExceededError');
+        }
+        incTrieRaw[k] = v;
+      },
+      get length() {
+        return Object.keys(incTrieRaw).length;
+      },
+      key: (i) => Object.keys(incTrieRaw)[i] ?? null,
+    };
+    const flowB = createSafeCashoutPlan({
+      planId: 'plan-r19-b',
+      mode: 'simulated_walkthrough',
+      route: swapRoute,
+      inputAmount: 3,
+      swapAmountConfirmedByUser: true,
+      totalSellAmount: 300,
+      depositAddress: DEPOSIT_ADDR,
+      probeReference: '3fabb333333333333333333333333333333333333333',
+      remainderReference: '2fabb444444444444444444444444444444444444444',
+      nowIso: '2026-12-07T11:20:00.000Z',
+    });
+    savePlanToStorage(incTrieStorage, baseA);
+    blockBirthTrie = true;
+    savePlanToStorage(incTrieStorage, flowB);
+    expect(incTrieRaw[`takehome_active_ref_v1:${buildPlanStorageKey(swapRoute.routeKey, '3000000000')}`]).toBe(
+      flowB.probeReference,
+    );
+    expect(loadPlanForSlot(incTrieStorage, swapRoute.routeKey, '3000000000')?.probeReference).toBe(
+      flowB.probeReference,
+    );
+
+    // 4b. R19 Medium #4b: Two independent module runtimes (`vi.resetModules()`) create their first flow in the
+    // EXACT SAME MILLISECOND (`2026-12-07T11:20:00.000Z`) -> second-created Flow B MUST become active and stay active!
+    const sameMsRaw: Record<string, string> = {};
+    const sameMsStorage: StorageLike = {
+      getItem: (k) => (k in sameMsRaw ? sameMsRaw[k]! : null),
+      setItem: (k, v) => {
+        sameMsRaw[k] = v;
+      },
+      get length() {
+        return Object.keys(sameMsRaw).length;
+      },
+      key: (i) => Object.keys(sameMsRaw)[i] ?? null,
+    };
+    vi.resetModules();
+    const tab1Mod = await import('../plan-storage');
+    tab1Mod.savePlanToStorage(sameMsStorage, { ...baseA, updatedAt: '2026-12-07T11:20:00.000Z' });
+    vi.resetModules();
+    const tab2Mod = await import('../plan-storage');
+    tab2Mod.savePlanToStorage(sameMsStorage, { ...flowB, updatedAt: '2026-12-07T11:20:00.000Z' });
+    expect(sameMsRaw[`takehome_active_ref_v1:${buildPlanStorageKey(swapRoute.routeKey, '3000000000')}`]).toBe(
+      flowB.probeReference,
+    );
+    expect(tab2Mod.loadPlanForSlot(sameMsStorage, swapRoute.routeKey, '3000000000')?.probeReference).toBe(
+      flowB.probeReference,
+    );
+    // Even if Tab 1 later edits Flow A at `11:30`, Flow B stays active!
+    tab1Mod.savePlanToStorage(sameMsStorage, { ...baseA, updatedAt: '2026-12-07T11:30:00.000Z' });
+    expect(tab2Mod.loadPlanForSlot(sameMsStorage, swapRoute.routeKey, '3000000000')?.probeReference).toBe(
+      flowB.probeReference,
+    );
   });
 });

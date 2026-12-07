@@ -201,12 +201,13 @@ export function SafeCashoutStepper({
       }
 
       if (diskRefPlan.probeStatus === 'AMBIGUOUS') {
+        delete completedFlowsRef.current[diskRefPlan.probeReference];
         const key = buildPlanStorageKey(diskRefPlan.routeKey, diskRefPlan.inputAmountAtomic);
         if (memoryPlansRef.current[key]?.probeReference === diskRefPlan.probeReference) {
           memoryPlansRef.current[key] = diskRefPlan;
         }
         setPlan((prev) =>
-          prev && prev.probeReference === diskRefPlan.probeReference && prev.remainderCompletedAt === null
+          prev && prev.probeReference === diskRefPlan.probeReference
             ? diskRefPlan
             : prev,
         );

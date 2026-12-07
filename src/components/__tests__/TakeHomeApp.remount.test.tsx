@@ -869,12 +869,13 @@ describe('TakeHomeApp + SafeCashoutStepper route-switch remount & tombstone regr
     const walletLink = container.querySelector('a[href^="solana:"]') as HTMLAnchorElement;
     expect(walletLink).not.toBeNull();
 
-    // Evict Flow A's draft from disk, then inject `takehome_fact_ambiguous_v1:<refA>` mid-lookup (right as legacy slot candidates finish reading)
+    // Evict Flow A's draft from disk, then inject `takehome_fact_ambiguous_v1:<refA>` INSIDE `resolveCanonicalCompletionForRef`
+    // (right when `takehome_completed_plan_v1:<refA>` is read, AFTER the initial `readWinningAmbiguousFact` check!)
     window.localStorage.clear();
     const origGetItem = Storage.prototype.getItem;
     let injectedMidLookup = false;
     const getSpy = vi.spyOn(Storage.prototype, 'getItem').mockImplementation(function (this: Storage, k: string) {
-      if (!injectedMidLookup && k.startsWith('takehome_plan_v5:')) {
+      if (!injectedMidLookup && k === `takehome_completed_plan_v1:${PROBE_REF_A}`) {
         injectedMidLookup = true;
         Storage.prototype.setItem.call(
           this,
