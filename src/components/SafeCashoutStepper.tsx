@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState, type RefObject } from 'react';
 import { Keypair } from '@solana/web3.js';
 import QRCode from 'qrcode';
 import {
@@ -59,6 +59,8 @@ interface SafeCashoutStepperProps {
   simplePrices: MarketSnapshot['simplePrices'];
   quoteOutOfSync: boolean;
   marketStale: boolean;
+  /** Page-level ref surviving route-switch remounts so completed plans persist even if localStorage throws QuotaExceededError. */
+  sessionPlansRef?: RefObject<Record<string, SafeCashoutPlan>>;
 }
 
 function computeEstimatedSellAtomic(route: RouteEvaluation, inputAmount: number): string {
@@ -103,6 +105,7 @@ export function SafeCashoutStepper({
   simplePrices,
   quoteOutOfSync,
   marketStale,
+  sessionPlansRef,
 }: SafeCashoutStepperProps) {
   const inputMeta = CASHOUT_ASSETS[route.inputAsset];
   const sellMeta = CASHOUT_ASSETS[route.sellAsset];
@@ -132,8 +135,9 @@ export function SafeCashoutStepper({
 
   const verifyReqIdRef = useRef(0);
   const verifyAbortRef = useRef<AbortController | null>(null);
-  // In-memory fallback map preserves active real plans across same-route re-quotes even when localStorage throws SecurityError
-  const memoryPlansRef = useRef<Record<string, SafeCashoutPlan>>({});
+  // Prefer page-level ref (survives route-switch remounts) with local fallback if standalone
+  const localFallbackPlansRef = useRef<Record<string, SafeCashoutPlan>>({});
+  const memoryPlansRef = sessionPlansRef ?? localFallbackPlansRef;
 
   const cancelPendingVerify = () => {
     verifyReqIdRef.current += 1;
@@ -209,7 +213,7 @@ export function SafeCashoutStepper({
     setAddressInput('');
     setConfirmedSwapInput('');
     setPlan(fresh);
-  }, [route, inputAmount, inputAmountAtomic, estimatedSellAtomic, estimatedSellDecimal]);
+  }, [route, inputAmount, inputAmountAtomic, estimatedSellAtomic, estimatedSellDecimal, memoryPlansRef]);
 
   // Verify in render that `plan` strictly matches BOTH the current route AND exact inputAmountAtomic
   const planMatchesRoute = doesPlanMatchQuote(plan, route, inputAmountAtomic, estimatedSellAtomic);
@@ -217,9 +221,11 @@ export function SafeCashoutStepper({
   // Persist crash-resumable state per (routeKey, inputAmountAtomic) only when plan matches current quote
   useEffect(() => {
     if (!plan || !planMatchesRoute) return;
-    memoryPlansRef.current[buildPlanStorageKey(plan.routeKey, plan.inputAmountAtomic)] = plan;
+    const key = buildPlanStorageKey(plan.routeKey, plan.inputAmountAtomic);
+    const existingMem = memoryPlansRef.current[key] ?? null;
+    memoryPlansRef.current[key] = selectPreferredPlan(plan, existingMem) ?? plan;
     savePlanToStorage(getSafeLocalStorage(), plan);
-  }, [plan, planMatchesRoute]);
+  }, [plan, planMatchesRoute, memoryPlansRef]);
 
   const activePlan = planMatchesRoute ? plan : null;
   const planSellMeta = activePlan ? CASHOUT_ASSETS[activePlan.sellAsset] : sellMeta;

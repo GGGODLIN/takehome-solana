@@ -1001,5 +1001,52 @@ describe('TakeHome R4 regression suite — plan storage, quote matching, shared 
     expect(loadPlansMapFromStorage(null)).toEqual({});
     expect(loadLegacySwapPlanForRoute(null, swapRoute.routeKey)).toBeNull();
     expect(() => savePlanToStorage(null, v3SwapUnlocked)).not.toThrow();
+
+    // R8 #1: Completed record written later to legacy v3 map by an older open tab MUST win over an older unlocked v4 copy
+    const v3CompletedLater = markRemainderCompleted(v3SwapUnlocked, null, '2026-12-07T04:00:00.000Z');
+    const raceStorage = createMemoryStorage({
+      [LEGACY_V3_MAP_KEY]: JSON.stringify({
+        [buildPlanStorageKey(swapRoute.routeKey, '3000000000')]: v3CompletedLater,
+      }),
+      [STORAGE_MAP_KEY]: JSON.stringify({
+        [buildPlanStorageKey(swapRoute.routeKey, '3000000000')]: v3SwapUnlocked,
+      }),
+    });
+    const mergedRace = loadPlansMapFromStorage(raceStorage);
+    expect(mergedRace[buildPlanStorageKey(swapRoute.routeKey, '3000000000')]?.remainderCompletedAt).toBe(
+      '2026-12-07T04:00:00.000Z',
+    );
+    expect(isRemainderUnlocked(mergedRace[buildPlanStorageKey(swapRoute.routeKey, '3000000000')]!)).toBe(false);
+
+    // R8 #1b: Saving another route to v4 MUST NOT clone untouched v3 routes as stale copies into v4
+    const v3OnlyStorage = createMemoryStorage({
+      [LEGACY_V3_MAP_KEY]: JSON.stringify({
+        [buildPlanStorageKey(swapRoute.routeKey, '3000000000')]: v3SwapUnlocked,
+      }),
+    });
+    const otherV4Plan = createSafeCashoutPlan({
+      planId: 'plan-other-v4',
+      mode: 'real',
+      route: swapRoute,
+      inputAmount: 2,
+      swapAmountConfirmedByUser: false,
+      totalSellAmount: 200,
+      depositAddress: DEPOSIT_ADDR,
+      probeReference: PROBE_REF,
+      remainderReference: REM_REF,
+      nowIso: MOCK_NOW,
+    });
+    savePlanToStorage(v3OnlyStorage, otherV4Plan);
+    const persistedV4Raw = JSON.parse(v3OnlyStorage.store[STORAGE_MAP_KEY]!) as Record<string, unknown>;
+    expect(persistedV4Raw[buildPlanStorageKey(swapRoute.routeKey, '3000000000')]).toBeUndefined();
+    expect(persistedV4Raw[buildPlanStorageKey(swapRoute.routeKey, '2000000000')]).toBeDefined();
+
+    // R8 #3: Quarantined suspicious swap record sitting ONLY in legacy single key `takehome_safe_cashout_plan_v3`
+    // MUST be excluded from payable map AND surfaced read-only by loadLegacySwapPlanForRoute
+    const singleV3Storage = createMemoryStorage({
+      takehome_safe_cashout_plan_v3: JSON.stringify(taintedV3Copy),
+    });
+    expect(loadPlansMapFromStorage(singleV3Storage)[buildPlanStorageKey(swapRoute.routeKey, '300000000')]).toBeUndefined();
+    expect(loadLegacySwapPlanForRoute(singleV3Storage, swapRoute.routeKey)?.probeReference).toBe(PROBE_REF);
   });
 });

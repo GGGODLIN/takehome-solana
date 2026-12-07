@@ -24,6 +24,7 @@ import {
   type FiatCode,
   type QuoteReceipt,
   type RouteEvaluation,
+  type SafeCashoutPlan,
 } from '@/core/index';
 import { SafeCashoutStepper } from './SafeCashoutStepper';
 
@@ -115,6 +116,8 @@ export function TakeHomeApp({ initialReceipt }: TakeHomeAppProps) {
 
   const quoteReqIdRef = useRef(0);
   const quoteAbortRef = useRef<AbortController | null>(null);
+  // Page-level plan memory survives SafeCashoutStepper route-switch remounts even when localStorage writes fail
+  const sessionPlansRef = useRef<Record<string, SafeCashoutPlan>>({});
 
   // Optional privacy-preserving read-only wallet lookup (POST only)
   const [showWalletLookup, setShowWalletLookup] = useState(false);
@@ -928,6 +931,7 @@ export function TakeHomeApp({ initialReceipt }: TakeHomeAppProps) {
             simplePrices={receipt.replaySnapshot.simplePrices}
             quoteOutOfSync={!isQuoteInSync}
             marketStale={liveSnapshotStale}
+            sessionPlansRef={sessionPlansRef}
           />
         )}
 
