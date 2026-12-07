@@ -13,8 +13,8 @@
     "typecheck": "tsc --noEmit",
     "lint": "eslint .",
     "test": "vitest run",
-    "cli:snapshot": "tsx src/cli/snapshot.ts",
-    "cli:replay": "tsx src/cli/replay.ts"
+    "cli:snapshot": "node --import tsx src/cli/snapshot.ts",
+    "cli:replay": "node --import tsx src/cli/replay.ts"
   },
   "dependencies": {
     "@solana/web3.js": "^1.98.0",

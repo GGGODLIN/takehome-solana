@@ -424,6 +424,52 @@ function safeStorageGetItem(storage: StorageLike, key: string): string | null {
   }
 }
 
+function tryStorageGetItem(
+  storage: StorageLike,
+  key: string,
+): { ok: true; value: string | null } | { ok: false; value: null } {
+  try {
+    return { ok: true, value: storage.getItem(key) };
+  } catch {
+    return { ok: false, value: null };
+  }
+}
+
+/**
+ * When `storage.getItem(targetKey)` throws (e.g. `SecurityError`), checks via `storage.key()` enumeration
+ * whether `targetKey` can be positively confirmed ABSENT from storage. If `targetKey` IS present (or if
+ * enumeration is unavailable / throws), fails closed (`false`) so we NEVER overwrite an unreadable existing receipt!
+ */
+function canConfirmKeyAbsentWithoutGetItem(storage: StorageLike, targetKey: string): boolean {
+  try {
+    if (typeof storage.length !== 'number' || typeof storage.key !== 'function') {
+      return false;
+    }
+    for (let i = 0; i < storage.length; i += 1) {
+      if (storage.key(i) === targetKey) {
+        return false;
+      }
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function hasAnyLegacy18LeafAtHex16(storage: StorageLike, scopePrefix: string, hex16: string): boolean {
+  if (safeStorageGetItem(storage, `${scopePrefix}:B:${hex16}`) !== null) {
+    return true;
+  }
+  const leaf18Prefix = `${scopePrefix}:L:${hex16}`;
+  for (let b = 0; b < 256; b += 1) {
+    const hh = b.toString(16).padStart(2, '0');
+    if (safeStorageGetItem(storage, `${leaf18Prefix}${hh}`) !== null) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function writeSlotBirthTrieRef(
   storage: StorageLike,
   slotKey: string,
@@ -433,22 +479,21 @@ function writeSlotBirthTrieRef(
 ): void {
   const scopePrefix = `${SLOT_BIRTH_TRIE_KEY_PREFIX}${slotKey}`;
   const hex16 = encodeBirthToHex16(born);
-  if (!isNewBirth) {
-    // Do NOT backfill a partial 16-hex leaf if this flow or another R20 flow at `hex16` owns an 18-hex leaf
-    // (18-hex R20 trie writes always mark depth-16 `:B:${hex16}`, whereas 16-hex writes only mark `:B:` up to depth 15).
+  const leafKey = `${scopePrefix}:L:${hex16}`;
+
+  const existingRaw = safeStorageGetItem(storage, leafKey);
+  const lines = existingRaw ? existingRaw.split('\n').filter((s) => s.length > 0) : [];
+  if (!isNewBirth && !lines.includes(probeReference)) {
+    // Only skip backfilling a NEW partial 16-hex leaf entry when an R20 18-hex leaf exists at `hex16`;
+    // if `probeReference` is ALREADY inside `:L:${hex16}`, fall through to repair any missing `:B:` ancestor markers!
     const legacy18Key = `${scopePrefix}:L:${hex16}${computeLegacyR20RefTieByteHex(probeReference)}`;
     if (
       safeStorageGetItem(storage, legacy18Key) !== null ||
-      safeStorageGetItem(storage, `${scopePrefix}:B:${hex16}`) !== null
+      hasAnyLegacy18LeafAtHex16(storage, scopePrefix, hex16)
     ) {
       return;
     }
   }
-  const leafKey = `${scopePrefix}:L:${hex16}`;
-
-  const existingRaw = safeStorageGetItem(storage, leafKey);
-
-  const lines = existingRaw ? existingRaw.split('\n').filter((s) => s.length > 0) : [];
   let nextLines: string[];
   if (isNewBirth) {
     // Newly-born flow goes to the TAIL (latest arrival at this `(bornMs, seq)` leaf — zero hash collision!)
@@ -562,35 +607,36 @@ function shouldFlowTakeActivePointer(
     if (inBorn.bornMs !== curBorn.bornMs) return inBorn.bornMs > curBorn.bornMs;
     if (inBorn.seq !== curBorn.seq) return inBorn.seq > curBorn.seq;
 
-    // Exact `(bornMs, seq)` tie:
+    // Exact `(bornMs, seq)` tie: compute a strict total-order tuple `(tier, pos, hash, ref)` depending ONLY
+    // on storage state at `(slotKey, hex16)` so comparisons are 100% transitive (zero cycles across mixed 16/18-hex leaves!).
     const slotKey = buildPlanStorageKey(incomingPlan.routeKey, incomingPlan.inputAmountAtomic);
+    const scopePrefix = `${SLOT_BIRTH_TRIE_KEY_PREFIX}${slotKey}`;
     const hex16 = encodeBirthToHex16(inBorn);
-    const leafKey16 = `${SLOT_BIRTH_TRIE_KEY_PREFIX}${slotKey}:L:${hex16}`;
+    const rawLeaf = safeStorageGetItem(storage, `${scopePrefix}:L:${hex16}`);
+    const uniqueRefs16: string[] = [];
+    if (rawLeaf) {
+      const lines = rawLeaf.split('\n').filter((s) => s.length > 0);
+      for (let i = 0; i < lines.length; i += 1) {
+        const r = lines[i]!;
+        if (lines.lastIndexOf(r) === i) {
+          uniqueRefs16.push(r);
+        }
+      }
+    }
+    const use16HexTier =
+      uniqueRefs16.length >= 2 ||
+      (uniqueRefs16.length === 1 && !hasAnyLegacy18LeafAtHex16(storage, scopePrefix, hex16));
+
+    const inIdx = use16HexTier ? uniqueRefs16.indexOf(incomingPlan.probeReference) : -1;
+    const curIdx = use16HexTier ? uniqueRefs16.indexOf(currentActiveRef) : -1;
+    const inTier = inIdx >= 0 ? 2 : 1;
+    const curTier = curIdx >= 0 ? 2 : 1;
+    if (inTier !== curTier) return inTier > curTier;
+    if (inTier === 2 && inIdx !== curIdx) return inIdx > curIdx;
+
     const inHash = computeLegacyR20RefTieByteHex(incomingPlan.probeReference);
     const curHash = computeLegacyR20RefTieByteHex(currentActiveRef);
-    const inLeaf18 = safeStorageGetItem(storage, `${SLOT_BIRTH_TRIE_KEY_PREFIX}${slotKey}:L:${hex16}${inHash}`);
-    const curLeaf18 = safeStorageGetItem(storage, `${SLOT_BIRTH_TRIE_KEY_PREFIX}${slotKey}:L:${hex16}${curHash}`);
-
-    const rawLeaf = safeStorageGetItem(storage, leafKey16);
-    if (rawLeaf) {
-      const refs = rawLeaf.split('\n').filter((s) => s.length > 0);
-      const inIdx = refs.lastIndexOf(incomingPlan.probeReference);
-      const curIdx = refs.lastIndexOf(currentActiveRef);
-      // 1. Both flows recorded in the 16-hex multi-ref leaf -> arrival order wins.
-      if (inIdx !== -1 && curIdx !== -1 && inIdx !== curIdx) {
-        return inIdx > curIdx;
-      }
-      // 2. Neither flow owns a legacy R20 18-hex leaf (pure R21+ flows, e.g. empty-leaf overwrite) -> leaf presence wins.
-      if (inLeaf18 === null && curLeaf18 === null && inIdx !== curIdx) {
-        return inIdx > curIdx;
-      }
-    }
-
-    // 3. Whenever EITHER flow owns a legacy R20 (`d465e26`) 18-hex leaf and the 16-hex leaf did not cover both,
-    // compare R20's 8-bit FNV-1a hash tie-breaker (`inHash > curHash`)!
-    if (inLeaf18 !== null || curLeaf18 !== null) {
-      if (inHash !== curHash) return inHash > curHash;
-    }
+    if (inHash !== curHash) return inHash > curHash;
 
     return incomingPlan.probeReference > currentActiveRef;
   }
@@ -937,14 +983,22 @@ function writeTrieAndShardDoneTimestamp(
   for (const shard of computeLegacyTimeShards(completedAt)) {
     const shardKey = `${FACT_DONE_TS_KEY_PREFIX}${probeReference}:${shard}`;
     try {
-      let existingParsed = parseDoneTsRaw(safeStorageGetItem(storage, shardKey));
+      const initialShardRead = tryStorageGetItem(storage, shardKey);
+      if (!initialShardRead.ok && !canConfirmKeyAbsentWithoutGetItem(storage, shardKey)) {
+        continue;
+      }
+      let existingParsed = parseDoneTsRaw(initialShardRead.value);
       let mustWriteSealed = alreadyPreAmbSealed || anyDoneTsSealed || Boolean(existingParsed?.sealedBeforeAmb);
       if (readRawAmbiguousFact(storage, probeReference) !== null) {
         if (readWinningAmbiguousFact(storage, probeReference, hintSlot) !== null) return anyDoneTsSealed;
         mustWriteSealed = true;
-        existingParsed = parseDoneTsRaw(safeStorageGetItem(storage, shardKey));
+        const afterAmbShard = tryStorageGetItem(storage, shardKey);
+        if (!afterAmbShard.ok && !canConfirmKeyAbsentWithoutGetItem(storage, shardKey)) continue;
+        existingParsed = parseDoneTsRaw(afterAmbShard.value);
       } else if (!mustWriteSealed) {
-        const recheckParsed = parseDoneTsRaw(safeStorageGetItem(storage, shardKey));
+        const recheckShard = tryStorageGetItem(storage, shardKey);
+        if (!recheckShard.ok && !canConfirmKeyAbsentWithoutGetItem(storage, shardKey)) continue;
+        const recheckParsed = parseDoneTsRaw(recheckShard.value);
         if (recheckParsed) {
           existingParsed = recheckParsed;
           if (recheckParsed.sealedBeforeAmb) mustWriteSealed = true;
@@ -952,7 +1006,9 @@ function writeTrieAndShardDoneTimestamp(
         if (readRawAmbiguousFact(storage, probeReference) !== null) {
           if (readWinningAmbiguousFact(storage, probeReference, hintSlot) !== null) return anyDoneTsSealed;
           mustWriteSealed = true;
-          existingParsed = parseDoneTsRaw(safeStorageGetItem(storage, shardKey));
+          const afterAmbShard2 = tryStorageGetItem(storage, shardKey);
+          if (!afterAmbShard2.ok && !canConfirmKeyAbsentWithoutGetItem(storage, shardKey)) continue;
+          existingParsed = parseDoneTsRaw(afterAmbShard2.value);
         }
       }
       const chosenIso = normalizeUnsealedIso(pickEarliestIso(existingParsed?.iso ?? null, completedAt) ?? completedAt);
@@ -969,13 +1025,20 @@ function writeTrieAndShardDoneTimestamp(
           storage.setItem(shardKey, chosenIso);
         }
         if (readRawAmbiguousFact(storage, probeReference) === null) {
-          const afterParsed = parseDoneTsRaw(safeStorageGetItem(storage, shardKey));
-          if (afterParsed) {
-            if (!afterParsed.sealedBeforeAmb) {
-              storage.setItem(shardKey, sealIsoSameByteLength(afterParsed.iso));
-            }
-            if (parseDoneTsRaw(safeStorageGetItem(storage, shardKey))?.sealedBeforeAmb) {
-              anyDoneTsSealed = true;
+          const afterShardRead = tryStorageGetItem(storage, shardKey);
+          if (afterShardRead.ok) {
+            const afterParsed = parseDoneTsRaw(afterShardRead.value);
+            if (afterParsed) {
+              const afterChosen = normalizeUnsealedIso(pickEarliestIso(afterParsed.iso, chosenIso) ?? afterParsed.iso);
+              if (afterParsed.sealedBeforeAmb || readRawAmbiguousFact(storage, probeReference) === null) {
+                const sealedAfter = sealIsoSameByteLength(afterChosen);
+                if (afterShardRead.value !== sealedAfter) {
+                  storage.setItem(shardKey, sealedAfter);
+                }
+              }
+              if (parseDoneTsRaw(safeStorageGetItem(storage, shardKey))?.sealedBeforeAmb) {
+                anyDoneTsSealed = true;
+              }
             }
           }
         }
@@ -2255,57 +2318,89 @@ function persistIndependentCompletion(
     return false;
   }
   try {
-    let rawExistingFlow = safeStorageGetItem(storage, flowKey);
-    let existingParsedFlow = parseDoneTsRaw(rawExistingFlow);
-    let mustSealFlow = Boolean(existingParsedFlow?.sealedBeforeAmb) || (priorPreAmbSealed && !doneTsSealed);
-    if (readRawAmbiguousFact(storage, ref) !== null) {
-      if (readWinningAmbiguousFact(storage, ref, hintSlot) !== null) {
-        return false;
-      }
-      // `ambKey` is already on disk AND completion won -> MUST write `'t'` sealed so we never erase or omit a seal!
-      mustSealFlow = true;
-      rawExistingFlow = safeStorageGetItem(storage, flowKey);
-      existingParsedFlow = parseDoneTsRaw(rawExistingFlow);
-    } else if (!mustSealFlow) {
-      const recheckRaw = safeStorageGetItem(storage, flowKey);
-      const recheckParsed = parseDoneTsRaw(recheckRaw);
-      if (recheckParsed) {
-        rawExistingFlow = recheckRaw;
-        existingParsedFlow = recheckParsed;
-        if (recheckParsed.sealedBeforeAmb) mustSealFlow = true;
-      }
+    const initialFlowRead = tryStorageGetItem(storage, flowKey);
+    if (!initialFlowRead.ok && !canConfirmKeyAbsentWithoutGetItem(storage, flowKey)) {
+      flowKeyDurable = false;
+    } else {
+      let rawExistingFlow = initialFlowRead.value;
+      let existingParsedFlow = parseDoneTsRaw(rawExistingFlow);
+      let canWriteFlow = true;
+      let mustSealFlow = Boolean(existingParsedFlow?.sealedBeforeAmb) || (priorPreAmbSealed && !doneTsSealed);
       if (readRawAmbiguousFact(storage, ref) !== null) {
         if (readWinningAmbiguousFact(storage, ref, hintSlot) !== null) {
           return false;
         }
+        // `ambKey` is already on disk AND completion won -> MUST write `'t'` sealed so we never erase or omit a seal!
         mustSealFlow = true;
-        rawExistingFlow = safeStorageGetItem(storage, flowKey);
-        existingParsedFlow = parseDoneTsRaw(rawExistingFlow);
+        const afterAmbFlowRead = tryStorageGetItem(storage, flowKey);
+        if (!afterAmbFlowRead.ok && !canConfirmKeyAbsentWithoutGetItem(storage, flowKey)) {
+          canWriteFlow = false;
+        } else {
+          rawExistingFlow = afterAmbFlowRead.value;
+          existingParsedFlow = parseDoneTsRaw(rawExistingFlow);
+        }
+      } else if (!mustSealFlow) {
+        const recheckRead = tryStorageGetItem(storage, flowKey);
+        if (!recheckRead.ok && !canConfirmKeyAbsentWithoutGetItem(storage, flowKey)) {
+          canWriteFlow = false;
+        } else {
+          const recheckParsed = parseDoneTsRaw(recheckRead.value);
+          if (recheckParsed) {
+            rawExistingFlow = recheckRead.value;
+            existingParsedFlow = recheckParsed;
+            if (recheckParsed.sealedBeforeAmb) mustSealFlow = true;
+          }
+          if (readRawAmbiguousFact(storage, ref) !== null) {
+            if (readWinningAmbiguousFact(storage, ref, hintSlot) !== null) {
+              return false;
+            }
+            mustSealFlow = true;
+            const latestRead = tryStorageGetItem(storage, flowKey);
+            if (!latestRead.ok && !canConfirmKeyAbsentWithoutGetItem(storage, flowKey)) {
+              canWriteFlow = false;
+            } else {
+              rawExistingFlow = latestRead.value;
+              existingParsedFlow = parseDoneTsRaw(rawExistingFlow);
+            }
+          }
+        }
       }
-    }
-    const existingTs = existingParsedFlow?.iso ?? null;
-    const targetTs = normalizeUnsealedIso(pickEarliestIso(existingTs, cleanDoneAt) ?? cleanDoneAt);
-    if (mustSealFlow) {
-      const sealedTarget = sealIsoSameByteLength(targetTs);
-      if (rawExistingFlow === sealedTarget) {
-        flowKeyDurable = true;
-      } else {
-        storage.setItem(flowKey, sealedTarget);
-        const verified = readDirectFlowTombstone(storage, ref);
-        flowKeyDurable = Boolean(verified && verified.length > 0);
-      }
-    } else {
-      if (existingTs && rawExistingFlow === targetTs) {
-        flowKeyDurable = true;
-      } else {
-        storage.setItem(flowKey, targetTs);
-        const verified = readDirectFlowTombstone(storage, ref);
-        flowKeyDurable = Boolean(verified && verified.length > 0);
-      }
-      if (flowKeyDurable && !doneTsSealed && readRawAmbiguousFact(storage, ref) === null) {
-        const afterTs = readDirectFlowTombstone(storage, ref);
-        if (afterTs) {
-          storage.setItem(flowKey, sealIsoSameByteLength(afterTs));
+      if (canWriteFlow) {
+        const existingTs = existingParsedFlow?.iso ?? null;
+        const targetTs = normalizeUnsealedIso(pickEarliestIso(existingTs, cleanDoneAt) ?? cleanDoneAt);
+        if (mustSealFlow) {
+          const sealedTarget = sealIsoSameByteLength(targetTs);
+          if (rawExistingFlow === sealedTarget) {
+            flowKeyDurable = true;
+          } else {
+            storage.setItem(flowKey, sealedTarget);
+            const verified = readDirectFlowTombstone(storage, ref);
+            flowKeyDurable = Boolean(verified && verified.length > 0);
+          }
+        } else {
+          if (existingTs && rawExistingFlow === targetTs) {
+            flowKeyDurable = true;
+          } else {
+            storage.setItem(flowKey, targetTs);
+            const verified = readDirectFlowTombstone(storage, ref);
+            flowKeyDurable = Boolean(verified && verified.length > 0);
+          }
+          if (flowKeyDurable && !doneTsSealed && readRawAmbiguousFact(storage, ref) === null) {
+            const afterRead = tryStorageGetItem(storage, flowKey);
+            if (afterRead.ok) {
+              const afterParsed = parseDoneTsRaw(afterRead.value);
+              const afterChosen = normalizeUnsealedIso(
+                pickEarliestIso(afterParsed?.iso ?? null, targetTs) ?? targetTs,
+              );
+              const sealedAfter = sealIsoSameByteLength(afterChosen);
+              if (
+                (afterParsed?.sealedBeforeAmb || readRawAmbiguousFact(storage, ref) === null) &&
+                afterRead.value !== sealedAfter
+              ) {
+                storage.setItem(flowKey, sealedAfter);
+              }
+            }
+          }
         }
       }
     }
@@ -2360,7 +2455,11 @@ function persistIndependentCompletion(
       return { existingPlan, rawWasSealed, cleanSerializable };
     };
 
-    let existingRaw = safeStorageGetItem(storage, planKey);
+    const initialPlanRead = tryStorageGetItem(storage, planKey);
+    if (!initialPlanRead.ok && !canConfirmKeyAbsentWithoutGetItem(storage, planKey)) {
+      return flowKeyDurable;
+    }
+    let existingRaw = initialPlanRead.value;
     let built = buildPlanCandidateFromRaw(existingRaw);
     let mustSealPlan = built.rawWasSealed || (priorPreAmbSealed && !doneTsSealed);
     if (readRawAmbiguousFact(storage, ref) !== null) {
@@ -2368,15 +2467,21 @@ function persistIndependentCompletion(
         return flowKeyDurable;
       }
       mustSealPlan = true;
-      const refreshedRaw = safeStorageGetItem(storage, planKey);
-      if (refreshedRaw !== existingRaw) {
-        existingRaw = refreshedRaw;
+      const refreshedRead = tryStorageGetItem(storage, planKey);
+      if (!refreshedRead.ok && !canConfirmKeyAbsentWithoutGetItem(storage, planKey)) {
+        return flowKeyDurable;
+      }
+      if (refreshedRead.value !== existingRaw) {
+        existingRaw = refreshedRead.value;
         built = buildPlanCandidateFromRaw(existingRaw);
       }
     } else if (!mustSealPlan) {
-      const refreshedRaw = safeStorageGetItem(storage, planKey);
-      if (refreshedRaw !== existingRaw) {
-        existingRaw = refreshedRaw;
+      const refreshedRead = tryStorageGetItem(storage, planKey);
+      if (!refreshedRead.ok && !canConfirmKeyAbsentWithoutGetItem(storage, planKey)) {
+        return flowKeyDurable;
+      }
+      if (refreshedRead.value !== existingRaw) {
+        existingRaw = refreshedRead.value;
         built = buildPlanCandidateFromRaw(existingRaw);
       }
       if (built.rawWasSealed) mustSealPlan = true;
@@ -2385,9 +2490,12 @@ function persistIndependentCompletion(
           return flowKeyDurable;
         }
         mustSealPlan = true;
-        const latestRawAfterAmb = safeStorageGetItem(storage, planKey);
-        if (latestRawAfterAmb !== existingRaw) {
-          existingRaw = latestRawAfterAmb;
+        const latestReadAfterAmb = tryStorageGetItem(storage, planKey);
+        if (!latestReadAfterAmb.ok && !canConfirmKeyAbsentWithoutGetItem(storage, planKey)) {
+          return flowKeyDurable;
+        }
+        if (latestReadAfterAmb.value !== existingRaw) {
+          existingRaw = latestReadAfterAmb.value;
           built = buildPlanCandidateFromRaw(existingRaw);
         }
       }
@@ -2422,13 +2530,23 @@ function persistIndependentCompletion(
         built.cleanSerializable.remainderCompletedAt &&
         readRawAmbiguousFact(storage, ref) === null
       ) {
-        storage.setItem(
-          planKey,
-          JSON.stringify({
-            ...built.cleanSerializable,
-            remainderCompletedAt: sealIsoSameByteLength(built.cleanSerializable.remainderCompletedAt),
-          }),
-        );
+        // Re-read & merge `planKey` right before sealing so any earlier timestamp persisted during `setItem` is preserved!
+        const postWritePlanRead = tryStorageGetItem(storage, planKey);
+        if (postWritePlanRead.ok) {
+          const postBuilt = buildPlanCandidateFromRaw(postWritePlanRead.value);
+          if (
+            postBuilt.cleanSerializable.remainderCompletedAt &&
+            (postBuilt.rawWasSealed || readRawAmbiguousFact(storage, ref) === null)
+          ) {
+            const sealedAfterPlanStr = JSON.stringify({
+              ...postBuilt.cleanSerializable,
+              remainderCompletedAt: sealIsoSameByteLength(postBuilt.cleanSerializable.remainderCompletedAt),
+            });
+            if (postWritePlanRead.value !== sealedAfterPlanStr) {
+              storage.setItem(planKey, sealedAfterPlanStr);
+            }
+          }
+        }
       }
     }
   } catch {
@@ -3109,7 +3227,9 @@ export function savePlanToStorage(
       return { rawWasSealed, toWriteDone };
     };
 
-    let latestDoneRaw = safeStorageGetItem(storage, doneKey);
+    const initialDoneRead = tryStorageGetItem(storage, doneKey);
+    let canWriteDoneKey = initialDoneRead.ok || canConfirmKeyAbsentWithoutGetItem(storage, doneKey);
+    let latestDoneRaw = initialDoneRead.value;
     let builtDone = buildDoneCandidateFromRaw(latestDoneRaw);
     let mustSealDone =
       builtDone.rawWasSealed ||
@@ -3120,15 +3240,19 @@ export function savePlanToStorage(
         return applyAmbiguousLock(cleanIncoming, postSaveCheckAmb);
       }
       mustSealDone = true;
-      const refreshedDoneRaw = safeStorageGetItem(storage, doneKey);
-      if (refreshedDoneRaw !== latestDoneRaw) {
-        latestDoneRaw = refreshedDoneRaw;
+      const refreshedDoneRead = tryStorageGetItem(storage, doneKey);
+      if (!refreshedDoneRead.ok && !canConfirmKeyAbsentWithoutGetItem(storage, doneKey)) {
+        canWriteDoneKey = false;
+      } else if (refreshedDoneRead.value !== latestDoneRaw) {
+        latestDoneRaw = refreshedDoneRead.value;
         builtDone = buildDoneCandidateFromRaw(latestDoneRaw);
       }
     } else {
-      const refreshedDoneRaw = safeStorageGetItem(storage, doneKey);
-      if (refreshedDoneRaw !== latestDoneRaw) {
-        latestDoneRaw = refreshedDoneRaw;
+      const refreshedDoneRead = tryStorageGetItem(storage, doneKey);
+      if (!refreshedDoneRead.ok && !canConfirmKeyAbsentWithoutGetItem(storage, doneKey)) {
+        canWriteDoneKey = false;
+      } else if (refreshedDoneRead.value !== latestDoneRaw) {
+        latestDoneRaw = refreshedDoneRead.value;
         builtDone = buildDoneCandidateFromRaw(latestDoneRaw);
       }
       if (builtDone.rawWasSealed) mustSealDone = true;
@@ -3138,43 +3262,65 @@ export function savePlanToStorage(
           return applyAmbiguousLock(cleanIncoming, postSaveCheckAmb);
         }
         mustSealDone = true;
-        const latestDoneAfterAmb = safeStorageGetItem(storage, doneKey);
-        if (latestDoneAfterAmb !== latestDoneRaw) {
-          latestDoneRaw = latestDoneAfterAmb;
+        const latestDoneReadAfterAmb = tryStorageGetItem(storage, doneKey);
+        if (!latestDoneReadAfterAmb.ok && !canConfirmKeyAbsentWithoutGetItem(storage, doneKey)) {
+          canWriteDoneKey = false;
+        } else if (latestDoneReadAfterAmb.value !== latestDoneRaw) {
+          latestDoneRaw = latestDoneReadAfterAmb.value;
           builtDone = buildDoneCandidateFromRaw(latestDoneRaw);
         }
       }
     }
 
-    rememberSlotKeyForAdapter(storage, doneKey);
-    try {
-      if (mustSealDone && builtDone.toWriteDone.remainderCompletedAt) {
-        // Never temporarily overwrite an already-sealed `doneKey` with unsealed `'T'` on retry or interleaving!
-        const sealedDoneStr = JSON.stringify({
-          ...builtDone.toWriteDone,
-          remainderCompletedAt: sealIsoSameByteLength(builtDone.toWriteDone.remainderCompletedAt),
-        });
-        if (latestDoneRaw !== sealedDoneStr) {
-          storage.setItem(doneKey, sealedDoneStr);
+    if (canWriteDoneKey) {
+      rememberSlotKeyForAdapter(storage, doneKey);
+      try {
+        if (mustSealDone && builtDone.toWriteDone.remainderCompletedAt) {
+          // Never temporarily overwrite an already-sealed `doneKey` with unsealed `'T'` on retry or interleaving!
+          const sealedDoneStr = JSON.stringify({
+            ...builtDone.toWriteDone,
+            remainderCompletedAt: sealIsoSameByteLength(builtDone.toWriteDone.remainderCompletedAt),
+          });
+          if (latestDoneRaw !== sealedDoneStr) {
+            storage.setItem(doneKey, sealedDoneStr);
+          }
+        } else {
+          storage.setItem(doneKey, JSON.stringify(builtDone.toWriteDone));
+          if (
+            builtDone.toWriteDone.remainderCompletedAt &&
+            readRawAmbiguousFact(storage, cleanIncoming.probeReference) === null
+          ) {
+            // Re-read & merge `doneKey` right before sealing so any earlier timestamp persisted during `setItem` is preserved!
+            const postWriteDoneRead = tryStorageGetItem(storage, doneKey);
+            if (postWriteDoneRead.ok) {
+              const postBuiltDone = buildDoneCandidateFromRaw(postWriteDoneRead.value);
+              if (
+                postBuiltDone.toWriteDone.remainderCompletedAt &&
+                (postBuiltDone.rawWasSealed || readRawAmbiguousFact(storage, cleanIncoming.probeReference) === null)
+              ) {
+                const sealedAfterDoneStr = JSON.stringify({
+                  ...postBuiltDone.toWriteDone,
+                  remainderCompletedAt: sealIsoSameByteLength(postBuiltDone.toWriteDone.remainderCompletedAt),
+                });
+                if (postWriteDoneRead.value !== sealedAfterDoneStr) {
+                  storage.setItem(doneKey, sealedAfterDoneStr);
+                }
+              }
+            } else if (canConfirmKeyAbsentWithoutGetItem(storage, doneKey)) {
+              storage.setItem(
+                doneKey,
+                JSON.stringify({
+                  ...builtDone.toWriteDone,
+                  remainderCompletedAt: sealIsoSameByteLength(builtDone.toWriteDone.remainderCompletedAt),
+                }),
+              );
+            }
+          }
         }
-      } else {
-        storage.setItem(doneKey, JSON.stringify(builtDone.toWriteDone));
-        if (
-          builtDone.toWriteDone.remainderCompletedAt &&
-          readRawAmbiguousFact(storage, cleanIncoming.probeReference) === null
-        ) {
-          storage.setItem(
-            doneKey,
-            JSON.stringify({
-              ...builtDone.toWriteDone,
-              remainderCompletedAt: sealIsoSameByteLength(builtDone.toWriteDone.remainderCompletedAt),
-            }),
-          );
-        }
+        registerItemInFallbackIndex(storage, doneKey);
+      } catch {
+        // Ignore storage quota / security errors
       }
-      registerItemInFallbackIndex(storage, doneKey);
-    } catch {
-      // Ignore storage quota / security errors
     }
     const postDoneAmb = finalizeCompletionTerminalOrder(storage, cleanIncoming.probeReference, slotHint);
     if (postDoneAmb) {

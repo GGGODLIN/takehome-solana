@@ -3489,34 +3489,32 @@ describe('TakeHome R4 regression suite — plan storage, quote matching, shared 
     expect(r20TieMod.loadPlanForSlot(asym18Backfilled, swapRoute.routeKey, '3000000000')?.probeReference).toBe(
       tieR20RefB,
     );
-    // And even when `:B:${hex16Tie}` was missing from quota and A is re-saved directly on `asym18Raw`, B STILL wins!
-    const asym18NoB16Raw: Record<string, string> = {
+    // And even when `:B:${hex16Tie}` was missing from quota and A is re-saved directly on live `asym18NoB16.store`, B STILL wins!
+    const asym18NoB16 = createMemoryStorage({
       ...asym18Raw,
-      [`takehome_slot_birth_v1:${slotKey}:B:${hex16Tie}`]: '1',
       [`takehome_slot_birth_v1:${slotKey}:B:${hex18TieB.slice(0, 17)}`]: '1',
-    };
-    const asym18NoB16 = createMemoryStorage(asym18NoB16Raw);
-    delete asym18NoB16Raw[`takehome_slot_birth_v1:${slotKey}:B:${hex16Tie}`];
+    });
+    expect(asym18NoB16.store[`takehome_slot_birth_v1:${slotKey}:B:${hex16Tie}`]).toBeUndefined();
     r20TieMod.savePlanToStorage(asym18NoB16, {
       ...baseA,
       probeReference: tieR20RefA,
       updatedAt: '2026-12-07T11:45:00.000Z',
     });
-    // Restore `:B:${hex16Tie}` so trie reader sees 18-hex leaf B while `:L:${hex16Tie}` was backfilled by A:
-    asym18NoB16Raw[`takehome_slot_birth_v1:${slotKey}:B:${hex16Tie}`] = '1';
+    expect(asym18NoB16.store[`takehome_slot_birth_v1:${slotKey}:L:${hex16Tie}`]).toBeUndefined();
+    asym18NoB16.store[`takehome_slot_birth_v1:${slotKey}:B:${hex16Tie}`] = '1';
     expect(r20TieMod.loadPlanForSlot(asym18NoB16, swapRoute.routeKey, '3000000000')?.probeReference).toBe(
       tieR20RefB,
     );
 
-    // 9d. R24 Medium #3: Storage adapter where `getItem(doneKey)` throws `SecurityError` while `setItem(doneKey)`
-    // succeeds MUST NOT throw an uncaught error out of `savePlanToStorage`!
+    // 9d. R24 Medium #3: Storage adapter where `getItem(doneKey)` throws while `doneKey` is confirmed absent
+    // and `setItem(doneKey)` succeeds MUST NOT throw an uncaught error out of `savePlanToStorage`!
     const secErrRef = '5ZWj7a1f8tWkjBESHKgrLmXshuXxqeY9SYcfbshpAqPc';
     const secErrDoneKey = buildDonePlanSlotKey(swapRoute.routeKey, '3000000000', secErrRef);
     const secErrRaw: Record<string, string> = {};
     const secErrStorage: StorageLike = {
       getItem: (k) => {
         if (k === secErrDoneKey) {
-          throw new Error('SecurityError: blocked doneKey read');
+          throw new Error('ReadError: blocked doneKey read');
         }
         return k in secErrRaw ? secErrRaw[k]! : null;
       },
@@ -3531,5 +3529,161 @@ describe('TakeHome R4 regression suite — plan storage, quote matching, shared 
     const secSaved = savePlanToStorage(secErrStorage, { ...doneA, probeReference: secErrRef });
     expect(secSaved.remainderCompletedAt).toBe('2026-12-07T11:08:00.000Z');
     expect(secErrRaw[secErrDoneKey]).toBeDefined();
+
+    // 10a. R25 Medium #1: Re-read & merge before 2nd sealing `setItem` on `doneKey` AND `planKey` so an inner
+    // `11:04` completion saved between the outer writer's 1st unsealed `11:08` write and 2nd sealing write is NEVER overwritten!
+    const nestedSealRefs = [
+      '5ZWj7a1f8tWkjBESHKgrLmXshuXxqeY9SYcfbshpAqPd',
+      '5ZWj7a1f8tWkjBESHKgrLmXshuXxqeY9SYcfbshpAqPe',
+    ] as const;
+    const nestedPrefixes = ['takehome_done_plan_v6:', 'takehome_completed_plan_v1:'] as const;
+    for (let idx = 0; idx < nestedPrefixes.length; idx += 1) {
+      const prefix = nestedPrefixes[idx]!;
+      const nestedRef = nestedSealRefs[idx]!;
+      const nestedRaw: Record<string, string> = {};
+      let firstSetFired = false;
+      let inNestedSave = false;
+      const nestedStorage: StorageLike = {
+        getItem: (k) => (k in nestedRaw ? nestedRaw[k]! : null),
+        setItem: (k, v) => {
+          if (!k.startsWith(prefix)) {
+            throw new Error('QuotaExceededError');
+          }
+          nestedRaw[k] = v;
+          if (!firstSetFired && !inNestedSave) {
+            firstSetFired = true;
+            inNestedSave = true;
+            savePlanToStorage(nestedStorage, {
+              ...doneA,
+              probeReference: nestedRef,
+              remainderCompletedAt: '2026-12-07T11:04:00.000Z',
+            });
+            inNestedSave = false;
+          }
+        },
+        get length() {
+          return Object.keys(nestedRaw).length;
+        },
+        key: (i) => Object.keys(nestedRaw)[i] ?? null,
+      };
+      const outerRes = savePlanToStorage(nestedStorage, { ...doneA, probeReference: nestedRef });
+      expect(outerRes.remainderCompletedAt).toBe('2026-12-07T11:04:00.000Z');
+      expect(getCompletedFlowTimestamp(nestedStorage, nestedRef)).toBe('2026-12-07T11:04:00.000Z');
+      expect(loadCompletedPlanByRef(nestedStorage, nestedRef)?.remainderCompletedAt).toBe(
+        '2026-12-07T11:04:00.000Z',
+      );
+    }
+
+    // 10b. R25 Medium #2: Transitive total order across mixed 16-hex leaf (`A\nB`) + 18-hex leaf (`C`) at same `(bornMs, seq)`
+    // with `fnv8(A) > fnv8(C) > fnv8(B)` -> `loadPlanForSlot` MUST select `B` regardless of whether `activeRefKey` is `B`, `A`, or `C`!
+    let mixRefA = '';
+    let mixRefC = '';
+    let mixRefB = '';
+    for (let n = 100; n < 9999; n += 1) {
+      const cand = `5ZWj7a1f8tWkjBESHKgrLmXshuXxqeY9SYcfbshp${String(n).padStart(4, '1').replace(/0/g, '2')}`;
+      if (!isValidSolanaAddress(cand)) continue;
+      const h = fnv8(cand);
+      if (!mixRefB && h < 80) mixRefB = cand;
+      else if (!mixRefC && h >= 100 && h <= 160) mixRefC = cand;
+      else if (!mixRefA && h > 190) mixRefA = cand;
+      if (mixRefA && mixRefB && mixRefC) break;
+    }
+    expect(fnv8(mixRefA)).toBeGreaterThan(fnv8(mixRefC));
+    expect(fnv8(mixRefC)).toBeGreaterThan(fnv8(mixRefB));
+    const hex18MixC = `${hex16Tie}${fnv8(mixRefC).toString(16).padStart(2, '0')}`;
+    for (const ptrCand of [mixRefB, mixRefA, mixRefC]) {
+      const mixRaw: Record<string, string> = {
+        [`takehome_draft_v6:${slotKey}::${mixRefA}`]: JSON.stringify({ ...baseA, probeReference: mixRefA }),
+        [`takehome_draft_v6:${slotKey}::${mixRefB}`]: JSON.stringify({ ...flowB, probeReference: mixRefB }),
+        [`takehome_draft_v6:${slotKey}::${mixRefC}`]: JSON.stringify({ ...baseA, probeReference: mixRefC }),
+        [`takehome_flow_born_v1:${mixRefA}`]: JSON.stringify({ bornMs: sameTieMs, seq: 1 }),
+        [`takehome_flow_born_v1:${mixRefB}`]: JSON.stringify({ bornMs: sameTieMs, seq: 1 }),
+        [`takehome_flow_born_v1:${mixRefC}`]: JSON.stringify({ bornMs: sameTieMs, seq: 1 }),
+        [`takehome_active_ref_v1:${slotKey}`]: ptrCand,
+        [`takehome_slot_birth_v1:${slotKey}:L:${hex16Tie}`]: `${mixRefA}\n${mixRefB}`,
+        [`takehome_slot_birth_v1:${slotKey}:L:${hex18MixC}`]: mixRefC,
+      };
+      for (let d = 1; d < 18; d += 1) {
+        mixRaw[`takehome_slot_birth_v1:${slotKey}:B:${hex18MixC.slice(0, d)}`] = '1';
+      }
+      vi.resetModules();
+      const mixMod = await import('../plan-storage');
+      const mixStore = createMemoryStorage(mixRaw);
+      expect(mixMod.loadPlanForSlot(mixStore, swapRoute.routeKey, '3000000000')?.probeReference).toBe(mixRefB);
+    }
+
+    // 10c. R25 Medium #3: When a flow is ALREADY recorded in `:L:${hex16}` with missing depth-15 `:B:` ancestor marker
+    // AND a stale depth-16 `:B:${hex16}` marker exists alongside stale `activeRefKey`, re-saving repairs `:B:` ancestors!
+    const repairRaw: Record<string, string> = {
+      [`takehome_draft_v6:${slotKey}::${mixRefA}`]: JSON.stringify({ ...baseA, probeReference: mixRefA }),
+      [`takehome_draft_v6:${slotKey}::${mixRefB}`]: JSON.stringify({ ...flowB, probeReference: mixRefB }),
+      [`takehome_flow_born_v1:${mixRefA}`]: JSON.stringify({ bornMs: sameTieMs - 5000, seq: 1 }),
+      [`takehome_flow_born_v1:${mixRefB}`]: JSON.stringify({ bornMs: sameTieMs, seq: 2 }),
+      [`takehome_active_ref_v1:${slotKey}`]: mixRefA,
+    };
+    const hex16RepairB = `${sameTieMs.toString(16).padStart(12, '0')}0002`;
+    repairRaw[`takehome_slot_birth_v1:${slotKey}:L:${hex16RepairB}`] = mixRefB;
+    for (let d = 1; d < 15; d += 1) {
+      repairRaw[`takehome_slot_birth_v1:${slotKey}:B:${hex16RepairB.slice(0, d)}`] = '1';
+    }
+    // Depth-15 `:B:` is missing while stale depth-16 `:B:${hex16RepairB}` exists:
+    repairRaw[`takehome_slot_birth_v1:${slotKey}:B:${hex16RepairB}`] = '1';
+    const repairStore = createMemoryStorage(repairRaw);
+    savePlanToStorage(repairStore, {
+      ...flowB,
+      probeReference: mixRefB,
+      updatedAt: '2026-12-07T11:50:00.000Z',
+    });
+    vi.resetModules();
+    const freshRepairMod = await import('../plan-storage');
+    repairStore.store[`takehome_active_ref_v1:${slotKey}`] = mixRefA;
+    expect(freshRepairMod.loadPlanForSlot(repairStore, swapRoute.routeKey, '3000000000')?.probeReference).toBe(
+      mixRefB,
+    );
+
+    // 10d. R25 Medium #4: Transient `getItem(doneKey)` error when `doneKey` ALREADY holds an earlier `11:04` receipt
+    // MUST NOT overwrite the existing `11:04` receipt with `11:08`!
+    const preserveErrRef = '5ZWj7a1f8tWkjBESHKgrLmXshuXxqeY9SYcfbshpAqPf';
+    const preserveDoneKey = buildDonePlanSlotKey(swapRoute.routeKey, '3000000000', preserveErrRef);
+    const preserveRaw: Record<string, string> = {};
+    let throwOnDoneRead = false;
+    const preserveStorage: StorageLike = {
+      getItem: (k) => {
+        if (throwOnDoneRead && k === preserveDoneKey) {
+          throw new Error('ReadError: transient doneKey read failure');
+        }
+        return k in preserveRaw ? preserveRaw[k]! : null;
+      },
+      setItem: (k, v) => {
+        if (k !== preserveDoneKey) {
+          throw new Error('QuotaExceededError');
+        }
+        preserveRaw[k] = v;
+      },
+      get length() {
+        return Object.keys(preserveRaw).length;
+      },
+      key: (i) => Object.keys(preserveRaw)[i] ?? null,
+    };
+    savePlanToStorage(preserveStorage, {
+      ...doneA,
+      probeReference: preserveErrRef,
+      remainderCompletedAt: '2026-12-07T11:04:00.000Z',
+    });
+    throwOnDoneRead = true;
+    expect(() =>
+      savePlanToStorage(preserveStorage, {
+        ...doneA,
+        probeReference: preserveErrRef,
+        remainderCompletedAt: '2026-12-07T11:08:00.000Z',
+      }),
+    ).not.toThrow();
+    throwOnDoneRead = false;
+    expect(loadPlanForSlot(preserveStorage, swapRoute.routeKey, '3000000000')?.remainderCompletedAt).toBe(
+      '2026-12-07T11:04:00.000Z',
+    );
+    expect(loadCompletedPlanByRef(preserveStorage, preserveErrRef)?.remainderCompletedAt).toBe(
+      '2026-12-07T11:04:00.000Z',
+    );
   });
 });
