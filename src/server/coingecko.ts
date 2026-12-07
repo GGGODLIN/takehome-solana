@@ -207,7 +207,7 @@ async function fetchLiveFromTier(
   for (const res of settled) {
     if (res.status === 'rejected') {
       anyFailed = true;
-      const reason = res.reason;
+      const reason: unknown = res.reason;
       if (reason instanceof UpstreamHttpError && (reason.status === 401 || reason.status === 403)) {
         authFailed = true;
       }
