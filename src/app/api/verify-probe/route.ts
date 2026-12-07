@@ -1,24 +1,45 @@
 import { NextResponse } from 'next/server';
 import { z } from 'zod';
-import { isValidSolanaAddress } from '@/core/solana-pay';
+import { CASHOUT_ASSETS } from '@/core/offramp-registry';
+import { isValidSolanaAddress, parseDecimalToAtomic } from '@/core/solana-pay';
 import type { CashoutAsset } from '@/core/types';
 import { checkRateLimit, getClientIp } from '@/server/rate-limit';
 import { verifyOnChainProbe } from '@/server/solana-rpc';
 
 export const dynamic = 'force-dynamic';
 
-const bodySchema = z.object({
-  recipient: z
-    .string()
-    .trim()
-    .refine((v) => isValidSolanaAddress(v), 'Invalid Solana deposit address.'),
-  reference: z
-    .string()
-    .trim()
-    .refine((v) => isValidSolanaAddress(v), 'Invalid Solana Pay reference key.'),
-  asset: z.enum(['USDC', 'USDT', 'SOL']),
-  probeAmount: z.coerce.number().finite().positive().max(10_000),
-});
+const bodySchema = z
+  .object({
+    recipient: z
+      .string()
+      .trim()
+      .refine((v) => isValidSolanaAddress(v), 'Invalid Solana deposit address (must decode to 32 bytes).'),
+    reference: z
+      .string()
+      .trim()
+      .refine((v) => isValidSolanaAddress(v), 'Invalid Solana Pay reference key (must decode to 32 bytes).'),
+    asset: z.enum(['USDC', 'USDT', 'SOL']),
+    probeAmount: z.union([z.string().trim().min(1), z.number().finite().positive()]),
+  })
+  .superRefine((val, ctx) => {
+    const decimals = CASHOUT_ASSETS[val.asset].decimals;
+    const atomic = parseDecimalToAtomic(val.probeAmount, decimals);
+    if (atomic === null) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['probeAmount'],
+        message: `probeAmount must be a positive decimal within ${decimals} decimals for ${val.asset}.`,
+      });
+    }
+    const asNum = Number(val.probeAmount);
+    if (!Number.isFinite(asNum) || asNum > 10_000) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['probeAmount'],
+        message: 'probeAmount exceeds safety maximum (10,000 units).',
+      });
+    }
+  });
 
 /**
  * Privacy-preserving probe verification endpoint (POST body only).

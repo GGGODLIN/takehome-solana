@@ -52,6 +52,7 @@ export async function GET(request: Request): Promise<NextResponse> {
     getNeededSwapQuotes(asset as CashoutAsset, amount, sellAssets),
   ]);
 
+  // Always pass real current time for online config-expiry and snapshot-freshness checks!
   const receipt = evaluateCashoutRoutes({
     fiat: fiat as FiatCode,
     inputAsset: asset as CashoutAsset,
@@ -59,6 +60,7 @@ export async function GET(request: Request): Promise<NextResponse> {
     userRegion: region,
     market,
     swapQuotes,
+    nowIso: new Date().toISOString(),
   });
 
   return NextResponse.json(receipt, {

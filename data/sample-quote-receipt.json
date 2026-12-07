@@ -3,8 +3,9 @@
   "calculatorVersion": "1.0.0",
   "configVersion": "2026-12-07.1",
   "quoteId": "th-sample-eur-500-usdc",
-  "evaluatedAt": "2026-12-07T03:20:45.134Z",
+  "evaluatedAt": "2026-12-07T05:02:36.346Z",
   "quoteMode": "INDICATIVE_ONLY",
+  "marketStale": false,
   "input": {
     "fiat": "EUR",
     "inputAsset": "USDC",
@@ -13,8 +14,8 @@
   },
   "marketSource": {
     "sourceTier": "pro",
-    "fetchedAt": "2026-12-07T03:20:45.134Z",
-    "expiresAt": "2026-12-07T03:25:45.134Z",
+    "fetchedAt": "2026-12-07T05:02:36.346Z",
+    "expiresAt": "2026-12-07T05:07:36.346Z",
     "cacheAgeMs": 0
   },
   "summary": {
@@ -70,12 +71,12 @@
         "target": "EUR",
         "last": 0.9246,
         "convertedLastUsd": 1.001,
-        "bidAskSpreadPct": 0.011081,
-        "costToMoveDownUsd": 1343940.1513407044,
-        "volumeUsd": 17064161,
+        "bidAskSpreadPct": 0.011082,
+        "costToMoveDownUsd": 1329190.5615210042,
+        "volumeUsd": 17237287,
         "isStale": false,
         "isAnomaly": false,
-        "timestamp": "2026-12-07T03:18:56+00:00",
+        "timestamp": "2026-12-07T04:59:43+00:00",
         "tradeUrl": "https://www.okx.com/trade-spot/usdc-eur"
       },
       "swapQuote": null,
@@ -88,7 +89,7 @@
         "netTakeHomeLocal": 461.8,
         "effectiveRatePerInputUnit": 0.9236,
         "orderSizeUsd": 500.5,
-        "depthHeadroomMultiple": 2685.2
+        "depthHeadroomMultiple": 2655.73
       },
       "savingsVsWorstLocal": 1.58,
       "savingsVsBestDirectSolLocal": null
@@ -133,29 +134,29 @@
         "coinId": "usd-coin",
         "base": "USDC",
         "target": "EUR",
-        "last": 0.9247,
+        "last": 0.9244,
         "convertedLastUsd": 1.001,
-        "bidAskSpreadPct": 0.010815,
-        "costToMoveDownUsd": 9366521.07635067,
-        "volumeUsd": 67071685,
+        "bidAskSpreadPct": 0.010818,
+        "costToMoveDownUsd": 9360071.617616924,
+        "volumeUsd": 66970503,
         "isStale": false,
         "isAnomaly": false,
-        "timestamp": "2026-12-07T03:17:14+00:00",
+        "timestamp": "2026-12-07T04:59:43+00:00",
         "tradeUrl": "https://www.bybit.com/trade/spot/USDC/EUR"
       },
       "swapQuote": null,
       "breakdown": {
-        "grossLocal": 462.35,
+        "grossLocal": 462.2,
         "halfSpreadCostLocal": 0.03,
         "takerFeeLocal": 0.46,
         "withdrawalFeeLocal": 1,
         "swapAndNetworkCostLocal": 0.01,
-        "netTakeHomeLocal": 460.85,
-        "effectiveRatePerInputUnit": 0.9217,
+        "netTakeHomeLocal": 460.7,
+        "effectiveRatePerInputUnit": 0.9214,
         "orderSizeUsd": 500.5,
-        "depthHeadroomMultiple": 18714.33
+        "depthHeadroomMultiple": 18701.44
       },
-      "savingsVsWorstLocal": 0.63,
+      "savingsVsWorstLocal": 0.48,
       "savingsVsBestDirectSolLocal": null
     },
     {
@@ -195,29 +196,29 @@
         "coinId": "usd-coin",
         "base": "USDC",
         "target": "EUR",
-        "last": 0.9245,
+        "last": 0.9244,
         "convertedLastUsd": 1.001,
         "bidAskSpreadPct": 0.010817,
-        "costToMoveDownUsd": 7802956.962644636,
-        "volumeUsd": 48364310,
+        "costToMoveDownUsd": 7897648.1961398255,
+        "volumeUsd": 48189031,
         "isStale": false,
         "isAnomaly": false,
-        "timestamp": "2026-12-07T03:18:58+00:00",
+        "timestamp": "2026-12-07T05:00:57+00:00",
         "tradeUrl": "https://pro.kraken.com/app/trade/USDC-EUR"
       },
       "swapQuote": null,
       "breakdown": {
-        "grossLocal": 462.25,
-        "halfSpreadCostLocal": 0.03,
+        "grossLocal": 462.2,
+        "halfSpreadCostLocal": 0.02,
         "takerFeeLocal": 0.92,
         "withdrawalFeeLocal": 1,
         "swapAndNetworkCostLocal": 0.01,
-        "netTakeHomeLocal": 460.29,
-        "effectiveRatePerInputUnit": 0.9206,
+        "netTakeHomeLocal": 460.24,
+        "effectiveRatePerInputUnit": 0.9205,
         "orderSizeUsd": 500.5,
-        "depthHeadroomMultiple": 15590.32
+        "depthHeadroomMultiple": 15779.52
       },
-      "savingsVsWorstLocal": 0.07,
+      "savingsVsWorstLocal": 0.02,
       "savingsVsBestDirectSolLocal": null
     },
     {
@@ -260,11 +261,11 @@
         "last": 0.9245,
         "convertedLastUsd": 1.001,
         "bidAskSpreadPct": 0.010817,
-        "costToMoveDownUsd": 767677.7698844855,
-        "volumeUsd": 16962989,
+        "costToMoveDownUsd": 793828.7329763627,
+        "volumeUsd": 18103787,
         "isStale": false,
         "isAnomaly": false,
-        "timestamp": "2026-12-07T03:17:12+00:00",
+        "timestamp": "2026-12-07T05:00:56+00:00",
         "tradeUrl": "https://www.coinbase.com/advanced-trade/spot/USDC-EUR"
       },
       "swapQuote": null,
@@ -277,7 +278,7 @@
         "netTakeHomeLocal": 460.22,
         "effectiveRatePerInputUnit": 0.9204,
         "orderSizeUsd": 500.5,
-        "depthHeadroomMultiple": 1533.82
+        "depthHeadroomMultiple": 1586.07
       },
       "savingsVsWorstLocal": 0,
       "savingsVsBestDirectSolLocal": null
@@ -325,14 +326,14 @@
         "coinId": "tether",
         "base": "USDT",
         "target": "EUR",
-        "last": 0.9238,
+        "last": 0.9239,
         "convertedLastUsd": 1,
-        "bidAskSpreadPct": 0.010825,
-        "costToMoveDownUsd": 2840661.171082904,
-        "volumeUsd": 15190543,
+        "bidAskSpreadPct": 0.010824,
+        "costToMoveDownUsd": 3668615.037853891,
+        "volumeUsd": 16581390,
         "isStale": false,
         "isAnomaly": false,
-        "timestamp": "2026-12-07T03:18:24+00:00",
+        "timestamp": "2026-12-07T04:59:44+00:00",
         "tradeUrl": "https://pro.kraken.com/app/trade/USDT-EUR"
       },
       "swapQuote": {
@@ -341,12 +342,12 @@
         "inputMint": "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
         "outputMint": "Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB",
         "inAmountAtomic": "500000000",
-        "outAmountAtomic": "500364591",
-        "otherAmountThresholdAtomic": "497862769",
-        "priceImpactPct": 0,
+        "outAmountAtomic": "500309697",
+        "otherAmountThresholdAtomic": "497808149",
+        "priceImpactPct": 0.0000017466588818182916,
         "slippageBps": 50,
-        "contextSlot": 478432487,
-        "fetchedAt": "2026-12-07T03:20:45.457Z",
+        "contextSlot": 478461182,
+        "fetchedAt": "2026-12-07T05:02:36.534Z",
         "source": "live-jupiter"
       },
       "breakdown": {
@@ -357,8 +358,8 @@
         "swapAndNetworkCostLocal": 0.01,
         "netTakeHomeLocal": 460.28,
         "effectiveRatePerInputUnit": 0.9206,
-        "orderSizeUsd": 500.36,
-        "depthHeadroomMultiple": 5677.18
+        "orderSizeUsd": 500.31,
+        "depthHeadroomMultiple": 7332.69
       },
       "savingsVsWorstLocal": null,
       "savingsVsBestDirectSolLocal": null
@@ -367,34 +368,34 @@
   "replaySnapshot": {
     "simplePrices": {
       "usd-coin": {
-        "usd": 0.999722,
-        "eur": 0.924044,
-        "twd": 32.99,
-        "gbp": 0.770079,
+        "usd": 0.999747,
+        "eur": 0.924089,
+        "twd": 33.02,
+        "gbp": 0.770126,
         "brl": 5.7,
         "try": 51.01,
         "aud": 1.52,
-        "inr": 92.96
+        "inr": 92.78
       },
       "tether": {
-        "usd": 0.999388,
-        "eur": 0.923735,
-        "twd": 32.98,
-        "gbp": 0.769821,
+        "usd": 0.999456,
+        "eur": 0.923821,
+        "twd": 33.01,
+        "gbp": 0.769902,
         "brl": 5.7,
         "try": 50.99,
         "aud": 1.52,
-        "inr": 92.93
+        "inr": 92.75
       },
       "solana": {
-        "usd": 61.53,
-        "eur": 56.87,
-        "twd": 2030.48,
-        "gbp": 47.4,
-        "brl": 351.05,
-        "try": 3139.44,
-        "aud": 93.54,
-        "inr": 5721.64
+        "usd": 61.68,
+        "eur": 57.02,
+        "twd": 2037.59,
+        "gbp": 47.52,
+        "brl": 351.97,
+        "try": 3147.12,
+        "aud": 93.77,
+        "inr": 5724.48
       }
     },
     "tickers": [
@@ -404,14 +405,14 @@
         "coinId": "usd-coin",
         "base": "USDC",
         "target": "EUR",
-        "last": 0.9245,
+        "last": 0.9244,
         "convertedLastUsd": 1.001,
         "bidAskSpreadPct": 0.010817,
-        "costToMoveDownUsd": 7802956.962644636,
-        "volumeUsd": 48364310,
+        "costToMoveDownUsd": 7897648.1961398255,
+        "volumeUsd": 48189031,
         "isStale": false,
         "isAnomaly": false,
-        "timestamp": "2026-12-07T03:18:58+00:00",
+        "timestamp": "2026-12-07T05:00:57+00:00",
         "tradeUrl": "https://pro.kraken.com/app/trade/USDC-EUR"
       },
       {
@@ -423,11 +424,11 @@
         "last": 0.9245,
         "convertedLastUsd": 1.001,
         "bidAskSpreadPct": 0.010817,
-        "costToMoveDownUsd": 767677.7698844855,
-        "volumeUsd": 16962989,
+        "costToMoveDownUsd": 793828.7329763627,
+        "volumeUsd": 18103787,
         "isStale": false,
         "isAnomaly": false,
-        "timestamp": "2026-12-07T03:17:12+00:00",
+        "timestamp": "2026-12-07T05:00:56+00:00",
         "tradeUrl": "https://www.coinbase.com/advanced-trade/spot/USDC-EUR"
       },
       {
@@ -438,12 +439,12 @@
         "target": "EUR",
         "last": 0.9246,
         "convertedLastUsd": 1.001,
-        "bidAskSpreadPct": 0.011081,
-        "costToMoveDownUsd": 1343940.1513407044,
-        "volumeUsd": 17064161,
+        "bidAskSpreadPct": 0.011082,
+        "costToMoveDownUsd": 1329190.5615210042,
+        "volumeUsd": 17237287,
         "isStale": false,
         "isAnomaly": false,
-        "timestamp": "2026-12-07T03:18:56+00:00",
+        "timestamp": "2026-12-07T04:59:43+00:00",
         "tradeUrl": "https://www.okx.com/trade-spot/usdc-eur"
       },
       {
@@ -452,14 +453,14 @@
         "coinId": "usd-coin",
         "base": "USDC",
         "target": "EUR",
-        "last": 0.9247,
+        "last": 0.9244,
         "convertedLastUsd": 1.001,
-        "bidAskSpreadPct": 0.010815,
-        "costToMoveDownUsd": 9366521.07635067,
-        "volumeUsd": 67071685,
+        "bidAskSpreadPct": 0.010818,
+        "costToMoveDownUsd": 9360071.617616924,
+        "volumeUsd": 66970503,
         "isStale": false,
         "isAnomaly": false,
-        "timestamp": "2026-12-07T03:17:14+00:00",
+        "timestamp": "2026-12-07T04:59:43+00:00",
         "tradeUrl": "https://www.bybit.com/trade/spot/USDC/EUR"
       },
       {
@@ -468,14 +469,14 @@
         "coinId": "tether",
         "base": "USDT",
         "target": "EUR",
-        "last": 0.9238,
+        "last": 0.9239,
         "convertedLastUsd": 1,
-        "bidAskSpreadPct": 0.010825,
-        "costToMoveDownUsd": 2840661.171082904,
-        "volumeUsd": 15190543,
+        "bidAskSpreadPct": 0.010824,
+        "costToMoveDownUsd": 3668615.037853891,
+        "volumeUsd": 16581390,
         "isStale": false,
         "isAnomaly": false,
-        "timestamp": "2026-12-07T03:18:24+00:00",
+        "timestamp": "2026-12-07T04:59:44+00:00",
         "tradeUrl": "https://pro.kraken.com/app/trade/USDT-EUR"
       }
     ],
@@ -486,12 +487,12 @@
         "inputMint": "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
         "outputMint": "Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB",
         "inAmountAtomic": "500000000",
-        "outAmountAtomic": "500364591",
-        "otherAmountThresholdAtomic": "497862769",
-        "priceImpactPct": 0,
+        "outAmountAtomic": "500309697",
+        "otherAmountThresholdAtomic": "497808149",
+        "priceImpactPct": 0.0000017466588818182916,
         "slippageBps": 50,
-        "contextSlot": 478432487,
-        "fetchedAt": "2026-12-07T03:20:45.457Z",
+        "contextSlot": 478461182,
+        "fetchedAt": "2026-12-07T05:02:36.534Z",
         "source": "live-jupiter"
       }
     ]

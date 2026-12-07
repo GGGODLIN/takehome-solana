@@ -1,8 +1,9 @@
 'use client';
 
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { Keypair } from '@solana/web3.js';
 import QRCode from 'qrcode';
+import { z } from 'zod';
 import {
   AlertTriangle,
   ArrowRight,
@@ -11,6 +12,7 @@ import {
   ExternalLink,
   Lock,
   RefreshCw,
+  ShieldAlert,
   ShieldCheck,
   Smartphone,
   Unlock,
@@ -23,73 +25,164 @@ import {
   createSafeCashoutPlan,
   DEMO_WALKTHROUGH_WALLET,
   FIAT_CORRIDORS,
+  formatAtomicToDecimal,
   isRemainderUnlocked,
   isValidSolanaAddress,
+  markRemainderCompleted,
+  parseDecimalToAtomic,
   updateDepositAddressAndResetProbe,
   type RouteEvaluation,
   type SafeCashoutPlan,
 } from '@/core/index';
 
-const STORAGE_KEY = 'takehome_safe_cashout_plan_v1';
+const STORAGE_KEY = 'takehome_safe_cashout_plan_v2';
+
+const savedPlanSchema = z.object({
+  schemaVersion: z.literal('1.0.0'),
+  planId: z.string().min(1),
+  mode: z.enum(['real', 'simulated_walkthrough']),
+  routeKey: z.string().min(1),
+  offRampId: z.string().min(1),
+  exchangeName: z.string().min(1),
+  fiat: z.enum(['EUR', 'TWD', 'GBP', 'USD', 'BRL', 'TRY', 'AUD', 'INR']),
+  inputAsset: z.enum(['USDC', 'USDT', 'SOL']),
+  sellAsset: z.enum(['USDC', 'USDT', 'SOL']),
+  requiresSwap: z.boolean(),
+  totalSellAmountAtomic: z.string().regex(/^\d+$/),
+  totalSellAmount: z.number().finite().nonnegative(),
+  probeAmountAtomic: z.string().regex(/^\d+$/).nullable(),
+  probeAmount: z.number().finite().positive().nullable(),
+  remainderAmountAtomic: z.string().regex(/^\d+$/).nullable(),
+  remainderAmount: z.number().finite().positive().nullable(),
+  depositAddress: z.string(),
+  depositNetwork: z.literal('solana'),
+  probeReference: z.string().min(1),
+  remainderReference: z.string().min(1),
+  swapCompleted: z.boolean(),
+  probeStatus: z.enum([
+    'PROBE_REQUIRED',
+    'PROBE_INELIGIBLE',
+    'PENDING',
+    'RPC_UNAVAILABLE',
+    'MISMATCH',
+    'AMBIGUOUS',
+    'EXPIRED_UNVERIFIED',
+    'ONCHAIN_VERIFIED_AWAITING_CREDIT',
+    'CREDIT_USER_ATTESTED',
+  ]),
+  probeSignature: z.string().nullable(),
+  probeSlot: z.number().int().nullable(),
+  probeCheckedAt: z.string().nullable(),
+  probeDetail: z.string(),
+  creditAttestedAt: z.string().nullable(),
+  remainderSentSignature: z.string().nullable(),
+  remainderCompletedAt: z.string().nullable(),
+  updatedAt: z.string(),
+});
 
 interface SafeCashoutStepperProps {
   route: RouteEvaluation;
   inputAmount: number;
+  quoteOutOfSync: boolean;
+  marketStale: boolean;
 }
 
-function computeTotalSellAmount(route: RouteEvaluation, inputAmount: number): number {
+function computeEstimatedSellAtomic(route: RouteEvaluation, inputAmount: number): string {
+  const sellMeta = CASHOUT_ASSETS[route.sellAsset];
   if (!route.requiresSwap || !route.swapQuote) {
-    return inputAmount;
+    return (parseDecimalToAtomic(inputAmount, sellMeta.decimals) ?? 0n).toString();
   }
-  const inDec = CASHOUT_ASSETS[route.inputAsset].decimals;
-  const outDec = CASHOUT_ASSETS[route.sellAsset].decimals;
-  const qIn = Number(route.swapQuote.inAmountAtomic) / 10 ** inDec;
-  const qOut = Number(route.swapQuote.outAmountAtomic) / 10 ** outDec;
-  if (!Number.isFinite(qIn) || qIn <= 0 || !Number.isFinite(qOut) || qOut <= 0) {
-    return inputAmount;
-  }
-  const raw = (inputAmount / qIn) * qOut;
-  return Number(raw.toFixed(route.sellAsset === 'SOL' ? 4 : 2));
+  const inMeta = CASHOUT_ASSETS[route.inputAsset];
+  const reqInAtomic = parseDecimalToAtomic(inputAmount, inMeta.decimals);
+  if (reqInAtomic === null) return '0';
+
+  const qInAtomic = BigInt(route.swapQuote.inAmountAtomic);
+  const qOutAtomic = BigInt(route.swapQuote.outAmountAtomic);
+  if (qInAtomic <= 0n || qOutAtomic <= 0n) return '0';
+  // Exact integer floor division (never rounds up above quoted output!)
+  return ((reqInAtomic * qOutAtomic) / qInAtomic).toString();
 }
 
 function generateFreshRef(): string {
   return Keypair.generate().publicKey.toBase58();
 }
 
-export function SafeCashoutStepper({ route, inputAmount }: SafeCashoutStepperProps) {
-  const totalSellAmount = useMemo(() => computeTotalSellAmount(route, inputAmount), [route, inputAmount]);
+function SimulatedQrPlaceholder({ label, amountText }: { label: string; amountText: string }) {
+  return (
+    <div
+      role="img"
+      aria-label={`Non-scannable simulated preview for ${amountText}`}
+      className="flex h-36 w-36 flex-col items-center justify-center rounded-lg border-2 border-dashed border-amber-400 bg-amber-50/70 p-3 text-center"
+    >
+      <ShieldCheck className="h-7 w-7 text-amber-700" />
+      <span className="mt-1.5 text-[10px] font-extrabold uppercase tracking-wider text-amber-900">
+        Simulated Preview
+      </span>
+      <span className="font-mono-num mt-1 text-xs font-bold text-slate-900">{amountText}</span>
+      <span className="mt-0.5 text-[10px] text-amber-800">{label}</span>
+    </div>
+  );
+}
+
+export function SafeCashoutStepper({
+  route,
+  inputAmount,
+  quoteOutOfSync,
+  marketStale,
+}: SafeCashoutStepperProps) {
+  const sellMeta = CASHOUT_ASSETS[route.sellAsset];
+  const estimatedSellAtomic = useMemo(
+    () => computeEstimatedSellAtomic(route, inputAmount),
+    [route, inputAmount],
+  );
+  const estimatedSellDecimal = useMemo(
+    () => (estimatedSellAtomic !== '0' ? formatAtomicToDecimal(BigInt(estimatedSellAtomic), sellMeta.decimals) : '0'),
+    [estimatedSellAtomic, sellMeta.decimals],
+  );
+
   const [mode, setMode] = useState<'simulated_walkthrough' | 'real'>('simulated_walkthrough');
-  const [addressInput, setAddressInput] = useState<string>(DEMO_WALKTHROUGH_WALLET);
+  const [addressInput, setAddressInput] = useState<string>('');
+  const [confirmedSwapInput, setConfirmedSwapInput] = useState<string>(estimatedSellDecimal);
   const [plan, setPlan] = useState<SafeCashoutPlan | null>(null);
-  const [probeQrUrl, setProbeQrUrl] = useState<string | null>(null);
-  const [remainderQrUrl, setRemainderQrUrl] = useState<string | null>(null);
+  // Bind each QR dataUrl strictly to the exact URI that produced it (prevents stale QR display)
+  const [probeQr, setProbeQr] = useState<{ uri: string; dataUrl: string } | null>(null);
+  const [remainderQr, setRemainderQr] = useState<{ uri: string; dataUrl: string } | null>(null);
   const [checkingProbe, setCheckingProbe] = useState(false);
   const [copiedUri, setCopiedUri] = useState<'probe' | 'remainder' | null>(null);
-  const [bankStepDone, setBankStepDone] = useState(false);
 
-  // Restore saved plan if it matches the selected route; otherwise initialize a fresh plan
+  const verifyReqIdRef = useRef(0);
+
+  // Restore saved plan ONLY on exact routeKey + swap direction + exact atomic amount match; otherwise reset cleanly
   useEffect(() => {
+    verifyReqIdRef.current += 1;
+    setCheckingProbe(false);
+    setConfirmedSwapInput(estimatedSellDecimal);
+
     let restored: SafeCashoutPlan | null = null;
     try {
-      const saved = window.localStorage.getItem(STORAGE_KEY);
-      if (saved) {
-        const parsed = JSON.parse(saved) as SafeCashoutPlan;
+      const raw = window.localStorage.getItem(STORAGE_KEY);
+      if (raw) {
+        const parsed = savedPlanSchema.safeParse(JSON.parse(raw));
         if (
-          parsed.schemaVersion === '1.0.0' &&
-          parsed.offRampId === route.offRampId &&
-          Math.abs(parsed.totalSellAmount - totalSellAmount) < 0.01
+          parsed.success &&
+          parsed.data.routeKey === route.routeKey &&
+          parsed.data.offRampId === route.offRampId &&
+          parsed.data.inputAsset === route.inputAsset &&
+          parsed.data.sellAsset === route.sellAsset &&
+          parsed.data.requiresSwap === route.requiresSwap &&
+          parsed.data.totalSellAmountAtomic === estimatedSellAtomic
         ) {
-          restored = parsed;
+          restored = parsed.data;
         }
       }
     } catch {
-      // Ignore corrupt localStorage entries
+      // Ignore corrupt storage
     }
 
     if (restored) {
       setPlan(restored);
       setMode(restored.mode);
-      setAddressInput(restored.depositAddress);
+      setAddressInput(restored.mode === 'real' ? restored.depositAddress : '');
       return;
     }
 
@@ -97,17 +190,16 @@ export function SafeCashoutStepper({ route, inputAmount }: SafeCashoutStepperPro
       planId: `plan-${Date.now()}`,
       mode: 'simulated_walkthrough',
       route,
-      totalSellAmount,
+      totalSellAmount: estimatedSellDecimal,
       depositAddress: DEMO_WALKTHROUGH_WALLET,
       probeReference: generateFreshRef(),
       remainderReference: generateFreshRef(),
       nowIso: new Date().toISOString(),
     });
     setMode('simulated_walkthrough');
-    setAddressInput(DEMO_WALKTHROUGH_WALLET);
+    setAddressInput('');
     setPlan(fresh);
-    setBankStepDone(false);
-  }, [route, totalSellAmount]);
+  }, [route, estimatedSellAtomic, estimatedSellDecimal]);
 
   // Persist crash-resumable state
   useEffect(() => {
@@ -115,59 +207,84 @@ export function SafeCashoutStepper({ route, inputAmount }: SafeCashoutStepperPro
     try {
       window.localStorage.setItem(STORAGE_KEY, JSON.stringify(plan));
     } catch {
-      // Ignore quota errors
+      // Ignore storage quota errors
     }
   }, [plan]);
 
   const addressValid = isValidSolanaAddress(addressInput);
+  const addressDirty = Boolean(plan && plan.mode === 'real' && addressInput.trim() !== plan.depositAddress);
+  const realExecutionBlocked = quoteOutOfSync || (mode === 'real' && marketStale) || addressDirty;
+
+  // BLOCKER FIX: NEVER generate real scannable Solana Pay URIs or wallet deep-links in simulated_walkthrough mode!
+  const probeAlreadyFinalized =
+    plan?.probeStatus === 'ONCHAIN_VERIFIED_AWAITING_CREDIT' ||
+    plan?.probeStatus === 'CREDIT_USER_ATTESTED';
 
   const probeUri = useMemo(() => {
-    if (!plan || !plan.probeAmount || !isValidSolanaAddress(plan.depositAddress)) return null;
+    if (
+      !plan ||
+      plan.mode !== 'real' ||
+      realExecutionBlocked ||
+      !plan.swapCompleted ||
+      probeAlreadyFinalized ||
+      !plan.probeAmountAtomic ||
+      !isValidSolanaAddress(plan.depositAddress)
+    ) {
+      return null;
+    }
     try {
+      const amountDecimal = formatAtomicToDecimal(BigInt(plan.probeAmountAtomic), sellMeta.decimals);
       return buildSolanaPayUri({
         recipient: plan.depositAddress,
         asset: plan.sellAsset,
-        amount: plan.probeAmount,
+        amount: amountDecimal,
         reference: plan.probeReference,
         label: `TakeHome Test Deposit (${plan.exchangeName})`,
-        message: `Test deposit: ${plan.probeAmount} ${plan.sellAsset} to ${plan.exchangeName}`,
+        message: `Test deposit: ${amountDecimal} ${plan.sellAsset} to ${plan.exchangeName}`,
       });
     } catch {
       return null;
     }
-  }, [plan]);
+  }, [plan, realExecutionBlocked, probeAlreadyFinalized, sellMeta.decimals]);
 
   const remainderUri = useMemo(() => {
-    if (!plan || !isRemainderUnlocked(plan) || !plan.remainderAmount || !isValidSolanaAddress(plan.depositAddress)) {
+    if (
+      !plan ||
+      plan.mode !== 'real' ||
+      realExecutionBlocked ||
+      !isRemainderUnlocked(plan) ||
+      !plan.remainderAmountAtomic ||
+      !isValidSolanaAddress(plan.depositAddress)
+    ) {
       return null;
     }
     try {
+      const amountDecimal = formatAtomicToDecimal(BigInt(plan.remainderAmountAtomic), sellMeta.decimals);
       return buildSolanaPayUri({
         recipient: plan.depositAddress,
         asset: plan.sellAsset,
-        amount: plan.remainderAmount,
+        amount: amountDecimal,
         reference: plan.remainderReference,
         label: `TakeHome Remainder (${plan.exchangeName})`,
-        message: `Verified remainder: ${plan.remainderAmount} ${plan.sellAsset} to ${plan.exchangeName}`,
+        message: `Verified remainder: ${amountDecimal} ${plan.sellAsset} to ${plan.exchangeName}`,
       });
     } catch {
       return null;
     }
-  }, [plan]);
+  }, [plan, realExecutionBlocked, sellMeta.decimals]);
 
-  // Render local browser QR codes (never send personal deposit addresses to external QR APIs!)
   useEffect(() => {
     let active = true;
     if (!probeUri) {
-      setProbeQrUrl(null);
+      setProbeQr(null);
       return;
     }
     QRCode.toDataURL(probeUri, { width: 196, margin: 1, color: { dark: '#0f172a', light: '#ffffff' } })
-      .then((url) => {
-        if (active) setProbeQrUrl(url);
+      .then((dataUrl) => {
+        if (active) setProbeQr({ uri: probeUri, dataUrl });
       })
       .catch(() => {
-        if (active) setProbeQrUrl(null);
+        if (active) setProbeQr(null);
       });
     return () => {
       active = false;
@@ -177,15 +294,15 @@ export function SafeCashoutStepper({ route, inputAmount }: SafeCashoutStepperPro
   useEffect(() => {
     let active = true;
     if (!remainderUri) {
-      setRemainderQrUrl(null);
+      setRemainderQr(null);
       return;
     }
     QRCode.toDataURL(remainderUri, { width: 196, margin: 1, color: { dark: '#0f766e', light: '#ffffff' } })
-      .then((url) => {
-        if (active) setRemainderQrUrl(url);
+      .then((dataUrl) => {
+        if (active) setRemainderQr({ uri: remainderUri, dataUrl });
       })
       .catch(() => {
-        if (active) setRemainderQrUrl(null);
+        if (active) setRemainderQr(null);
       });
     return () => {
       active = false;
@@ -195,68 +312,116 @@ export function SafeCashoutStepper({ route, inputAmount }: SafeCashoutStepperPro
   if (!plan) return null;
 
   const unlocked = isRemainderUnlocked(plan);
+  const completed = plan.remainderCompletedAt !== null;
   const corridor = FIAT_CORRIDORS[route.fiat];
+  const probeAmountDisplay = plan.probeAmountAtomic
+    ? formatAtomicToDecimal(BigInt(plan.probeAmountAtomic), sellMeta.decimals)
+    : null;
+  const remainderAmountDisplay = plan.remainderAmountAtomic
+    ? formatAtomicToDecimal(BigInt(plan.remainderAmountAtomic), sellMeta.decimals)
+    : null;
+  const totalSellDisplay = formatAtomicToDecimal(BigInt(plan.totalSellAmountAtomic), sellMeta.decimals);
 
   const handleModeSwitch = (nextMode: 'simulated_walkthrough' | 'real') => {
+    verifyReqIdRef.current += 1;
+    setCheckingProbe(false);
     const nextAddr = nextMode === 'simulated_walkthrough' ? DEMO_WALKTHROUGH_WALLET : '';
     const fresh = createSafeCashoutPlan({
       planId: `plan-${Date.now()}`,
       mode: nextMode,
       route,
-      totalSellAmount,
+      totalSellAmount: estimatedSellDecimal,
       depositAddress: nextAddr,
       probeReference: generateFreshRef(),
       remainderReference: generateFreshRef(),
       nowIso: new Date().toISOString(),
     });
     setMode(nextMode);
-    setAddressInput(nextAddr);
+    setAddressInput('');
+    setConfirmedSwapInput(estimatedSellDecimal);
     setPlan(fresh);
-    setBankStepDone(false);
   };
 
   const handleApplyAddress = () => {
-    if (!addressValid) return;
-    const updated = updateDepositAddressAndResetProbe(
-      plan,
-      addressInput,
-      generateFreshRef(),
-      generateFreshRef(),
-      new Date().toISOString(),
-    );
-    setPlan(updated);
-    setBankStepDone(false);
+    if (!addressValid || plan.mode !== 'real') return;
+    verifyReqIdRef.current += 1;
+    setCheckingProbe(false);
+    setPlan((prev) => {
+      if (!prev || prev.mode !== 'real') return prev;
+      return updateDepositAddressAndResetProbe(
+        prev,
+        addressInput,
+        generateFreshRef(),
+        generateFreshRef(),
+        new Date().toISOString(),
+      );
+    });
   };
 
-  const handleMarkSwapDone = () => {
-    setPlan({ ...plan, swapCompleted: true, updatedAt: new Date().toISOString() });
+  const handleConfirmSwapReceived = () => {
+    if (plan.mode === 'simulated_walkthrough') {
+      setPlan((prev) => (prev ? { ...prev, swapCompleted: true, updatedAt: new Date().toISOString() } : prev));
+      return;
+    }
+    const parsedAtomic = parseDecimalToAtomic(confirmedSwapInput, sellMeta.decimals);
+    if (parsedAtomic === null) return;
+    verifyReqIdRef.current += 1;
+    setCheckingProbe(false);
+    const exactReceivedStr = formatAtomicToDecimal(parsedAtomic, sellMeta.decimals);
+    // Rebuild probe & remainder from the ACTUAL post-swap received amount (never over-commit from estimate!)
+    const rebuilt = createSafeCashoutPlan({
+      planId: `plan-${Date.now()}`,
+      mode: 'real',
+      route,
+      totalSellAmount: exactReceivedStr,
+      depositAddress: plan.depositAddress,
+      probeReference: generateFreshRef(),
+      remainderReference: generateFreshRef(),
+      nowIso: new Date().toISOString(),
+    });
+    setPlan({ ...rebuilt, swapCompleted: true });
   };
 
   const handleSimulateProbeConfirmed = () => {
-    if (plan.probeStatus === 'PROBE_INELIGIBLE') return;
-    const updated = applyOnChainProbeResult(plan, {
-      status: 'ONCHAIN_VERIFIED_AWAITING_CREDIT',
-      signature: 'SimProbeFinalized9xQeWvG816bUx9EPjHmaT23yvVM2ZWbrrpZb9PusVFinDemo11111111111111111',
-      slot: 318_420_912,
-      detail:
-        'SIMULATED WALKTHROUGH: Test deposit reached Solana finalized commitment. Next, confirm it appears in your exchange balance before unlocking the remainder.',
-      checkedAt: new Date().toISOString(),
+    if (plan.mode !== 'simulated_walkthrough' || plan.probeStatus === 'PROBE_INELIGIBLE') return;
+    setPlan((prev) => {
+      if (!prev || prev.mode !== 'simulated_walkthrough' || prev.probeStatus === 'PROBE_INELIGIBLE') return prev;
+      return applyOnChainProbeResult(prev, {
+        status: 'ONCHAIN_VERIFIED_AWAITING_CREDIT',
+        signature: 'SimProbeFinalized9xQeWvG816bUx9EPjHmaT23yvVM2ZWbrrpZb9PusVFinDemo11111111111111111',
+        slot: 318_420_912,
+        detail:
+          'SIMULATED WALKTHROUGH: Test deposit reached Solana finalized commitment. Next, confirm it appears in your exchange balance before unlocking the remainder.',
+        checkedAt: new Date().toISOString(),
+      });
     });
-    setPlan(updated);
   };
 
   const handleRealProbeVerify = async () => {
-    if (!plan.probeAmount || !isValidSolanaAddress(plan.depositAddress)) return;
+    if (
+      plan.mode !== 'real' ||
+      realExecutionBlocked ||
+      !plan.probeAmountAtomic ||
+      !isValidSolanaAddress(plan.depositAddress)
+    ) {
+      return;
+    }
+    const reqId = ++verifyReqIdRef.current;
+    const reqPlanId = plan.planId;
+    const reqRef = plan.probeReference;
+    const reqAddr = plan.depositAddress;
+    const probeDecimal = formatAtomicToDecimal(BigInt(plan.probeAmountAtomic), sellMeta.decimals);
+
     setCheckingProbe(true);
     try {
       const res = await fetch('/api/verify-probe', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          recipient: plan.depositAddress,
-          reference: plan.probeReference,
+          recipient: reqAddr,
+          reference: reqRef,
           asset: plan.sellAsset,
-          probeAmount: plan.probeAmount,
+          probeAmount: probeDecimal,
         }),
       });
       const data = (await res.json()) as {
@@ -267,49 +432,91 @@ export function SafeCashoutStepper({ route, inputAmount }: SafeCashoutStepperPro
         checkedAt?: string;
         error?: string;
       };
-      if (!res.ok || !data.status) {
-        setPlan(
-          applyOnChainProbeResult(plan, {
+
+      // Guard against stale async responses after address change, mode switch, or route switch!
+      if (verifyReqIdRef.current !== reqId) return;
+
+      setPlan((prev) => {
+        if (
+          !prev ||
+          prev.planId !== reqPlanId ||
+          prev.mode !== 'real' ||
+          prev.probeReference !== reqRef ||
+          prev.depositAddress !== reqAddr ||
+          prev.probeStatus === 'PROBE_INELIGIBLE'
+        ) {
+          return prev;
+        }
+        if (!res.ok || !data.status) {
+          return applyOnChainProbeResult(prev, {
             status: 'RPC_UNAVAILABLE',
             signature: null,
             slot: null,
             detail: data.error ?? 'Could not reach probe verification API.',
             checkedAt: new Date().toISOString(),
-          }),
-        );
-        return;
-      }
-      setPlan(
-        applyOnChainProbeResult(plan, {
+          });
+        }
+        return applyOnChainProbeResult(prev, {
           status: data.status,
           signature: data.signature ?? null,
           slot: data.slot ?? null,
           detail: data.detail ?? 'Verification checked.',
           checkedAt: data.checkedAt ?? new Date().toISOString(),
-        }),
-      );
+        });
+      });
     } catch {
-      setPlan(
-        applyOnChainProbeResult(plan, {
+      if (verifyReqIdRef.current !== reqId) return;
+      setPlan((prev) => {
+        if (
+          !prev ||
+          prev.planId !== reqPlanId ||
+          prev.mode !== 'real' ||
+          prev.probeReference !== reqRef ||
+          prev.depositAddress !== reqAddr ||
+          prev.probeStatus === 'PROBE_INELIGIBLE'
+        ) {
+          return prev;
+        }
+        return applyOnChainProbeResult(prev, {
           status: 'RPC_UNAVAILABLE',
           signature: null,
           slot: null,
           detail: 'Network error while verifying test deposit on Solana RPC.',
           checkedAt: new Date().toISOString(),
-        }),
-      );
+        });
+      });
     } finally {
-      setCheckingProbe(false);
+      if (verifyReqIdRef.current === reqId) {
+        setCheckingProbe(false);
+      }
     }
   };
 
   const handleAttestCredit = () => {
-    try {
-      const updated = attestExchangeCreditReceived(plan, new Date().toISOString());
-      setPlan(updated);
-    } catch {
-      // Guarded by state machine
-    }
+    if (realExecutionBlocked) return;
+    setPlan((prev) => {
+      if (!prev) return prev;
+      try {
+        return attestExchangeCreditReceived(prev, new Date().toISOString());
+      } catch {
+        return prev;
+      }
+    });
+  };
+
+  const handleMarkRemainderDone = () => {
+    setPlan((prev) => {
+      if (!prev) return prev;
+      try {
+        return markRemainderCompleted(
+          prev,
+          prev.mode === 'simulated_walkthrough' ? 'SimRemainderCompleted' : null,
+          new Date().toISOString(),
+        );
+      } catch {
+        return prev;
+      }
+    });
   };
 
   const copyUri = async (which: 'probe' | 'remainder', uri: string) => {
@@ -321,6 +528,8 @@ export function SafeCashoutStepper({ route, inputAmount }: SafeCashoutStepperPro
       // Ignore clipboard permission errors
     }
   };
+
+  const confirmedSwapValid = parseDecimalToAtomic(confirmedSwapInput, sellMeta.decimals) !== null;
 
   return (
     <section
@@ -369,12 +578,26 @@ export function SafeCashoutStepper({ route, inputAmount }: SafeCashoutStepperPro
         </div>
       </div>
 
+      {quoteOutOfSync && (
+        <div className="mt-4 flex items-start gap-2.5 rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-xs font-medium text-rose-900">
+          <ShieldAlert className="mt-0.5 h-4 w-4 shrink-0 text-rose-700" />
+          Payment controls are paused while your updated cashout quote loads. Click &ldquo;Compare Live Cashout Routes&rdquo; to sync.
+        </div>
+      )}
+
+      {mode === 'real' && marketStale && (
+        <div className="mt-4 flex items-start gap-2.5 rounded-xl border border-amber-300 bg-amber-50 px-4 py-3 text-xs font-medium text-amber-950">
+          <ShieldAlert className="mt-0.5 h-4 w-4 shrink-0 text-amber-700" />
+          Market data is currently serving a recorded or stale snapshot (view-only). Real Solana Pay QR generation stays disabled until live CoinGecko quotes refresh.
+        </div>
+      )}
+
       {mode === 'simulated_walkthrough' ? (
         <div className="mt-4 flex items-start gap-3 rounded-xl border border-amber-200 bg-amber-50/80 px-4 py-3 text-sm text-amber-950">
           <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-700" />
           <div>
-            <span className="font-bold">SIMULATED WALKTHROUGH MODE (NO REAL FUNDS SENT)</span> — Try the entire
-            safety gate flow right here without connecting a wallet. Switch to{' '}
+            <span className="font-bold">SIMULATED WALKTHROUGH MODE (NO REAL FUNDS SENT)</span> — No scannable
+            payment QR or wallet URI is generated in walkthrough mode. Switch to{' '}
             <button
               type="button"
               onClick={() => handleModeSwitch('real')}
@@ -392,8 +615,8 @@ export function SafeCashoutStepper({ route, inputAmount }: SafeCashoutStepperPro
             address
           </label>
           <p className="mt-1 text-xs text-slate-600">
-            Your deposit address stays in your browser and is only sent via POST when you click Verify. Changing this
-            address immediately resets any prior test deposit confirmation.
+            Your deposit address stays in your browser and is only sent via POST when you click Check Test Deposit.
+            Editing this field pauses payment controls until locked, and locking a new address clears all prior confirmation.
           </p>
           <div className="mt-3 flex flex-col gap-2 sm:flex-row">
             <input
@@ -406,7 +629,7 @@ export function SafeCashoutStepper({ route, inputAmount }: SafeCashoutStepperPro
             />
             <button
               type="button"
-              disabled={!addressValid}
+              disabled={!addressValid || !addressDirty}
               onClick={handleApplyAddress}
               className="rounded-lg bg-slate-900 px-4 py-2 text-sm font-semibold text-white transition hover:bg-slate-800 disabled:cursor-not-allowed disabled:opacity-40"
             >
@@ -415,7 +638,12 @@ export function SafeCashoutStepper({ route, inputAmount }: SafeCashoutStepperPro
           </div>
           {addressInput.length > 0 && !addressValid && (
             <p className="mt-2 text-xs font-medium text-red-600">
-              That does not look like a valid Base58 Solana public address (32–44 characters).
+              That is not a valid 32-byte Base58 Solana public address.
+            </p>
+          )}
+          {addressDirty && addressValid && (
+            <p className="mt-2 text-xs font-semibold text-amber-800">
+              Unapplied address edit — click &ldquo;Lock Deposit Address&rdquo; to generate a fresh test deposit reference.
             </p>
           )}
         </div>
@@ -440,8 +668,8 @@ export function SafeCashoutStepper({ route, inputAmount }: SafeCashoutStepperPro
             </div>
             <h3 className="mt-3 text-base font-bold text-slate-900">
               {route.requiresSwap
-                ? `Swap ${inputAmount} ${route.inputAsset} → ${totalSellAmount} ${route.sellAsset}`
-                : `Confirm ${totalSellAmount} ${route.sellAsset} on Solana`}
+                ? `Swap ${inputAmount} ${route.inputAsset} → ${totalSellDisplay} ${route.sellAsset}`
+                : `Confirm ${totalSellDisplay} ${route.sellAsset} on Solana`}
             </h3>
             <p className="mt-2 text-sm text-slate-600">
               {route.requiresSwap
@@ -451,7 +679,11 @@ export function SafeCashoutStepper({ route, inputAmount }: SafeCashoutStepperPro
             <p className="mt-3 rounded-lg bg-white px-3 py-2 text-xs text-slate-600 ring-1 ring-slate-200/80">
               <span className="font-semibold text-slate-800">Network check:</span> Select{' '}
               <span className="font-semibold text-teal-800">Solana (SPL)</span> on {route.exchangeName}&apos;s deposit
-              screen. Min deposit: <span className="font-mono-num font-semibold">{route.routeDef.minimumDepositAsset ?? 'Check venue'} {route.sellAsset}</span>.
+              screen. Min deposit:{' '}
+              <span className="font-mono-num font-semibold">
+                {route.routeDef.minimumDepositAsset ?? 'Check venue'} {route.sellAsset}
+              </span>
+              .
             </p>
           </div>
 
@@ -467,12 +699,29 @@ export function SafeCashoutStepper({ route, inputAmount }: SafeCashoutStepperPro
                   Open Jupiter Swap ({route.inputAsset} → {route.sellAsset})
                   <ExternalLink className="h-3.5 w-3.5" />
                 </a>
+                {mode === 'real' && (
+                  <div>
+                    <label htmlFor="confirmed-swap-amt" className="block text-[11px] font-semibold text-slate-700">
+                      Actual {route.sellAsset} received after swap:
+                    </label>
+                    <input
+                      id="confirmed-swap-amt"
+                      type="text"
+                      value={confirmedSwapInput}
+                      onChange={(e) => setConfirmedSwapInput(e.target.value)}
+                      className="font-mono-num mt-1 w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-slate-900"
+                    />
+                  </div>
+                )}
                 <button
                   type="button"
-                  onClick={handleMarkSwapDone}
-                  className="rounded-lg bg-teal-700 px-3 py-2 text-xs font-semibold text-white hover:bg-teal-800"
+                  disabled={mode === 'real' && !confirmedSwapValid}
+                  onClick={handleConfirmSwapReceived}
+                  className="rounded-lg bg-teal-700 px-3 py-2 text-xs font-semibold text-white hover:bg-teal-800 disabled:opacity-40"
                 >
-                  {mode === 'simulated_walkthrough' ? 'Simulate Swap Completed' : 'I Finished Swapping in My Wallet'}
+                  {mode === 'simulated_walkthrough'
+                    ? 'Simulate Swap Completed'
+                    : `Lock Actual Received (${confirmedSwapInput} ${route.sellAsset})`}
                 </button>
               </div>
             ) : (
@@ -513,85 +762,105 @@ export function SafeCashoutStepper({ route, inputAmount }: SafeCashoutStepperPro
             </div>
 
             <h3 className="mt-3 text-base font-bold text-slate-900">
-              {plan.probeAmount !== null
-                ? `Send ${plan.probeAmount} ${plan.sellAsset} Test Deposit`
+              {probeAmountDisplay !== null
+                ? `Send ${probeAmountDisplay} ${plan.sellAsset} Test Deposit`
                 : 'Amount Too Small to Split Safely'}
             </h3>
             <p className="mt-1.5 text-xs text-slate-600">{plan.probeDetail}</p>
 
-            {plan.probeAmount !== null && probeUri && (
+            {/* Show payment request ONLY before probe is finalized */}
+            {probeAmountDisplay !== null && !probeAlreadyFinalized && (
               <div className="mt-3 flex flex-col items-center rounded-xl border border-slate-200 bg-slate-50 p-3">
-                {probeQrUrl ? (
-                  // eslint-disable-next-line @next/next/no-img-element
-                  <img
-                    src={probeQrUrl}
-                    alt={`Solana Pay QR for ${plan.probeAmount} ${plan.sellAsset} test deposit`}
-                    className="h-36 w-36 rounded-lg bg-white p-1.5 shadow-2xs"
+                {plan.mode === 'simulated_walkthrough' ? (
+                  <SimulatedQrPlaceholder
+                    label="Non-scannable walkthrough"
+                    amountText={`${probeAmountDisplay} ${plan.sellAsset}`}
                   />
+                ) : probeUri ? (
+                  <>
+                    {probeQr && probeQr.uri === probeUri ? (
+                      // eslint-disable-next-line @next/next/no-img-element
+                      <img
+                        src={probeQr.dataUrl}
+                        alt={`Solana Pay QR for ${probeAmountDisplay} ${plan.sellAsset} test deposit`}
+                        className="h-36 w-36 rounded-lg bg-white p-1.5 shadow-2xs"
+                      />
+                    ) : (
+                      <div className="flex h-36 w-36 items-center justify-center text-xs text-slate-400">
+                        Generating QR...
+                      </div>
+                    )}
+                    <div className="mt-2 flex w-full gap-2">
+                      <a
+                        href={probeUri}
+                        className="inline-flex flex-1 items-center justify-center gap-1 rounded-lg bg-slate-900 px-2.5 py-1.5 text-xs font-semibold text-white hover:bg-slate-800"
+                      >
+                        <Smartphone className="h-3.5 w-3.5" />
+                        Open Wallet
+                      </a>
+                      <button
+                        type="button"
+                        onClick={() => copyUri('probe', probeUri)}
+                        className="inline-flex items-center justify-center gap-1 rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-100"
+                      >
+                        <Copy className="h-3.5 w-3.5" />
+                        {copiedUri === 'probe' ? 'Copied' : 'URI'}
+                      </button>
+                    </div>
+                  </>
                 ) : (
-                  <div className="flex h-36 w-36 items-center justify-center text-xs text-slate-400">
-                    Generating QR...
+                  <div className="flex h-28 items-center justify-center px-2 text-center text-xs text-slate-500">
+                    {!plan.swapCompleted
+                      ? 'Complete Step 1 swap confirmation first.'
+                      : 'Lock a valid Solana deposit address above to generate your local Solana Pay QR.'}
                   </div>
                 )}
-                <div className="mt-2 flex w-full gap-2">
-                  <a
-                    href={probeUri}
-                    className="inline-flex flex-1 items-center justify-center gap-1 rounded-lg bg-slate-900 px-2.5 py-1.5 text-xs font-semibold text-white hover:bg-slate-800"
-                  >
-                    <Smartphone className="h-3.5 w-3.5" />
-                    Open Wallet
-                  </a>
-                  <button
-                    type="button"
-                    onClick={() => copyUri('probe', probeUri)}
-                    className="inline-flex items-center justify-center gap-1 rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-100"
-                  >
-                    <Copy className="h-3.5 w-3.5" />
-                    {copiedUri === 'probe' ? 'Copied' : 'URI'}
-                  </button>
-                </div>
               </div>
             )}
           </div>
 
           <div className="mt-4 space-y-2">
-            {plan.probeStatus !== 'PROBE_INELIGIBLE' &&
-              plan.probeStatus !== 'ONCHAIN_VERIFIED_AWAITING_CREDIT' &&
-              plan.probeStatus !== 'CREDIT_USER_ATTESTED' && (
-                <button
-                  type="button"
-                  disabled={!plan.swapCompleted || checkingProbe || !isValidSolanaAddress(plan.depositAddress)}
-                  onClick={mode === 'simulated_walkthrough' ? handleSimulateProbeConfirmed : handleRealProbeVerify}
-                  className="inline-flex w-full items-center justify-center gap-2 rounded-lg bg-teal-700 px-3 py-2 text-xs font-semibold text-white transition hover:bg-teal-800 disabled:cursor-not-allowed disabled:opacity-40"
-                >
-                  <RefreshCw className={`h-3.5 w-3.5 ${checkingProbe ? 'animate-spin' : ''}`} />
-                  {mode === 'simulated_walkthrough'
-                    ? 'Simulate Solana Finalized Confirmation'
-                    : checkingProbe
-                      ? 'Checking Solana Finality...'
-                      : 'Check Test Deposit on Solana'}
-                </button>
-              )}
+            {plan.probeStatus !== 'PROBE_INELIGIBLE' && !probeAlreadyFinalized && (
+              <button
+                type="button"
+                disabled={
+                  !plan.swapCompleted ||
+                  checkingProbe ||
+                  realExecutionBlocked ||
+                  (plan.mode === 'real' && !isValidSolanaAddress(plan.depositAddress))
+                }
+                onClick={mode === 'simulated_walkthrough' ? handleSimulateProbeConfirmed : handleRealProbeVerify}
+                className="inline-flex w-full items-center justify-center gap-2 rounded-lg bg-teal-700 px-3 py-2 text-xs font-semibold text-white transition hover:bg-teal-800 disabled:cursor-not-allowed disabled:opacity-40"
+              >
+                <RefreshCw className={`h-3.5 w-3.5 ${checkingProbe ? 'animate-spin' : ''}`} />
+                {mode === 'simulated_walkthrough'
+                  ? 'Simulate Solana Finalized Confirmation'
+                  : checkingProbe
+                    ? 'Checking Solana Finality...'
+                    : 'Check Test Deposit on Solana'}
+              </button>
+            )}
 
             {plan.probeStatus === 'ONCHAIN_VERIFIED_AWAITING_CREDIT' && (
               <div className="rounded-xl border border-amber-300 bg-amber-50 p-3">
                 <p className="text-xs font-semibold text-amber-950">
-                  Solana finalized (slot #{plan.probeSlot?.toLocaleString()}) — Remainder STILL LOCKED
+                  Solana finalized (slot #{plan.probeSlot?.toLocaleString('en-US')}) — Remainder STILL LOCKED
                 </p>
                 <p className="mt-1 text-xs text-amber-900">
                   On-chain finality only proves the wallet sent the tokens. Open {route.exchangeName} and verify{' '}
                   <span className="font-mono-num font-bold">
-                    {plan.probeAmount} {plan.sellAsset}
+                    {probeAmountDisplay} {plan.sellAsset}
                   </span>{' '}
                   is credited in your available balance first.
                 </p>
                 <button
                   type="button"
+                  disabled={realExecutionBlocked}
                   onClick={handleAttestCredit}
-                  className="mt-2.5 inline-flex w-full items-center justify-center gap-1.5 rounded-lg bg-amber-700 px-3 py-2 text-xs font-semibold text-white hover:bg-amber-800"
+                  className="mt-2.5 inline-flex w-full items-center justify-center gap-1.5 rounded-lg bg-amber-700 px-3 py-2 text-xs font-semibold text-white hover:bg-amber-800 disabled:opacity-40"
                 >
                   <Unlock className="h-3.5 w-3.5" />
-                  I See {plan.probeAmount} {plan.sellAsset} Credited in {route.exchangeName}
+                  I See {probeAmountDisplay} {plan.sellAsset} Credited in {route.exchangeName}
                 </button>
               </div>
             )}
@@ -608,7 +877,7 @@ export function SafeCashoutStepper({ route, inputAmount }: SafeCashoutStepperPro
         {/* STEP 3: Locked Remainder + Bank Withdrawal Checklist */}
         <div
           className={`flex flex-col justify-between rounded-xl border p-5 transition ${
-            unlocked
+            unlocked || completed
               ? 'border-teal-300 bg-teal-50/40 shadow-xs'
               : 'border-dashed border-slate-300 bg-slate-50/70'
           }`}
@@ -617,70 +886,111 @@ export function SafeCashoutStepper({ route, inputAmount }: SafeCashoutStepperPro
             <div className="flex items-center justify-between">
               <span
                 className={`inline-flex h-6 w-6 items-center justify-center rounded-full text-xs font-bold ${
-                  unlocked ? 'bg-teal-700 text-white' : 'bg-slate-300 text-slate-600'
+                  unlocked || completed ? 'bg-teal-700 text-white' : 'bg-slate-300 text-slate-600'
                 }`}
               >
                 3
               </span>
               <span
                 className={`inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 text-xs font-semibold ${
-                  unlocked ? 'bg-teal-100 text-teal-800' : 'bg-slate-200 text-slate-600'
+                  completed
+                    ? 'bg-emerald-100 text-emerald-900'
+                    : unlocked
+                      ? 'bg-teal-100 text-teal-800'
+                      : 'bg-slate-200 text-slate-600'
                 }`}
               >
-                {unlocked ? <Unlock className="h-3 w-3" /> : <Lock className="h-3 w-3" />}
-                {unlocked ? 'Unlocked' : 'Locked Until Step 2'}
+                {completed ? (
+                  <>
+                    <CheckCircle2 className="h-3 w-3" />
+                    Completed
+                  </>
+                ) : unlocked ? (
+                  <>
+                    <Unlock className="h-3 w-3" />
+                    Unlocked
+                  </>
+                ) : (
+                  <>
+                    <Lock className="h-3 w-3" />
+                    Locked Until Step 2
+                  </>
+                )}
               </span>
             </div>
 
             <h3 className="mt-3 text-base font-bold text-slate-900">
-              {plan.remainderAmount !== null
-                ? `Send Remainder (${plan.remainderAmount} ${plan.sellAsset}) & Withdraw ${route.fiat}`
+              {remainderAmountDisplay !== null
+                ? `Send Remainder (${remainderAmountDisplay} ${plan.sellAsset}) & Withdraw ${route.fiat}`
                 : 'Sell & Withdraw to Bank'}
             </h3>
 
-            {!unlocked ? (
+            {completed ? (
+              <div className="mt-3 rounded-xl border border-emerald-200 bg-white p-4 text-xs text-slate-700">
+                <div className="font-bold text-emerald-900">Cashout transfer recorded — payment QR closed.</div>
+                <p className="mt-1 text-slate-600">
+                  Completed at <span className="font-mono-num">{plan.remainderCompletedAt?.slice(11, 16)} UTC</span>.
+                  Payment controls stay hidden across page reloads to prevent accidental duplicate transfers.
+                </p>
+              </div>
+            ) : !unlocked ? (
               <p className="mt-2 text-sm text-slate-500">
-                The remainder transfer QR and wallet deep-link stay locked until Step 2 verifies Solana finality{' '}
+                The remainder transfer stays locked until Step 2 verifies Solana finality{' '}
                 <span className="font-semibold text-slate-700">and</span> you confirm the test deposit landed in your{' '}
                 {route.exchangeName} account.
               </p>
             ) : (
               <div className="mt-3 space-y-3">
-                {remainderUri && (
-                  <div className="flex flex-col items-center rounded-xl border border-teal-200 bg-white p-3">
-                    {remainderQrUrl && (
-                      // eslint-disable-next-line @next/next/no-img-element
-                      <img
-                        src={remainderQrUrl}
-                        alt={`Solana Pay QR for ${plan.remainderAmount} ${plan.sellAsset} remainder`}
-                        className="h-36 w-36 rounded-lg bg-white p-1.5"
-                      />
-                    )}
-                    <div className="mt-2 flex w-full gap-2">
-                      <a
-                        href={remainderUri}
-                        className="inline-flex flex-1 items-center justify-center gap-1 rounded-lg bg-teal-700 px-2.5 py-1.5 text-xs font-semibold text-white hover:bg-teal-800"
-                      >
-                        <Smartphone className="h-3.5 w-3.5" />
-                        Send Remainder
-                      </a>
-                      <button
-                        type="button"
-                        onClick={() => copyUri('remainder', remainderUri)}
-                        className="inline-flex items-center justify-center gap-1 rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-100"
-                      >
-                        <Copy className="h-3.5 w-3.5" />
-                        {copiedUri === 'remainder' ? 'Copied' : 'URI'}
-                      </button>
+                <div className="flex flex-col items-center rounded-xl border border-teal-200 bg-white p-3">
+                  {plan.mode === 'simulated_walkthrough' ? (
+                    <SimulatedQrPlaceholder
+                      label="Remainder unlocked preview"
+                      amountText={`${remainderAmountDisplay} ${plan.sellAsset}`}
+                    />
+                  ) : remainderUri ? (
+                    <>
+                      {remainderQr && remainderQr.uri === remainderUri ? (
+                        // eslint-disable-next-line @next/next/no-img-element
+                        <img
+                          src={remainderQr.dataUrl}
+                          alt={`Solana Pay QR for ${remainderAmountDisplay} ${plan.sellAsset} remainder`}
+                          className="h-36 w-36 rounded-lg bg-white p-1.5"
+                        />
+                      ) : (
+                        <div className="flex h-36 w-36 items-center justify-center text-xs text-slate-400">
+                          Generating QR...
+                        </div>
+                      )}
+                      <div className="mt-2 flex w-full gap-2">
+                        <a
+                          href={remainderUri}
+                          className="inline-flex flex-1 items-center justify-center gap-1 rounded-lg bg-teal-700 px-2.5 py-1.5 text-xs font-semibold text-white hover:bg-teal-800"
+                        >
+                          <Smartphone className="h-3.5 w-3.5" />
+                          Send Remainder
+                        </a>
+                        <button
+                          type="button"
+                          onClick={() => copyUri('remainder', remainderUri)}
+                          className="inline-flex items-center justify-center gap-1 rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-100"
+                        >
+                          <Copy className="h-3.5 w-3.5" />
+                          {copiedUri === 'remainder' ? 'Copied' : 'URI'}
+                        </button>
+                      </div>
+                    </>
+                  ) : (
+                    <div className="flex h-24 items-center justify-center text-center text-xs text-slate-500">
+                      Payment QR paused until quote &amp; deposit address are synced.
                     </div>
-                  </div>
-                )}
+                  )}
+                </div>
 
                 <div className="rounded-lg bg-white p-3 text-xs text-slate-700 ring-1 ring-teal-200">
                   <div className="font-semibold text-slate-900">Final Bank Withdrawal Checklist:</div>
                   <ol className="mt-1.5 list-decimal space-y-1 pl-4">
                     <li>
-                      Sell <span className="font-mono-num font-semibold">{totalSellAmount} {plan.sellAsset}</span> on{' '}
+                      Sell <span className="font-mono-num font-semibold">{totalSellDisplay} {plan.sellAsset}</span> on{' '}
                       <span className="font-semibold">{route.exchangeName}</span> ({route.sellAsset}/{route.fiat} spot
                       orderbook).
                     </li>
@@ -706,32 +1016,23 @@ export function SafeCashoutStepper({ route, inputAmount }: SafeCashoutStepperPro
           </div>
 
           <div className="mt-4">
-            {unlocked ? (
+            {completed ? (
+              <div className="flex items-center justify-center gap-1.5 rounded-lg bg-teal-100 px-3 py-2 text-xs font-semibold text-teal-900">
+                <CheckCircle2 className="h-4 w-4" />
+                Cashout Checklist Complete
+              </div>
+            ) : unlocked ? (
               <button
                 type="button"
-                onClick={() => setBankStepDone((v) => !v)}
-                className={`inline-flex w-full items-center justify-center gap-1.5 rounded-lg px-3 py-2 text-xs font-semibold transition ${
-                  bankStepDone
-                    ? 'bg-teal-100 text-teal-900'
-                    : 'bg-slate-900 text-white hover:bg-slate-800'
-                }`}
+                disabled={realExecutionBlocked}
+                onClick={handleMarkRemainderDone}
+                className="inline-flex w-full items-center justify-center gap-1.5 rounded-lg bg-slate-900 px-3 py-2 text-xs font-semibold text-white transition hover:bg-slate-800 disabled:opacity-40"
               >
-                {bankStepDone ? (
-                  <>
-                    <CheckCircle2 className="h-4 w-4" />
-                    Cashout Checklist Complete
-                  </>
-                ) : (
-                  <>
-                    Mark Bank Withdrawal Initiated
-                    <ArrowRight className="h-3.5 w-3.5" />
-                  </>
-                )}
+                Mark Bank Withdrawal Initiated
+                <ArrowRight className="h-3.5 w-3.5" />
               </button>
             ) : (
-              <p className="text-center text-xs text-slate-400">
-                Complete Step 2 to unlock remainder QR
-              </p>
+              <p className="text-center text-xs text-slate-400">Complete Step 2 to unlock remainder transfer</p>
             )}
           </div>
         </div>

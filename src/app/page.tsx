@@ -22,6 +22,7 @@ export default async function HomePage() {
     getNeededSwapQuotes(defaultAsset, defaultAmount, sellAssets),
   ]);
 
+  // Pass current server time so config expiry and market staleness are evaluated live
   const initialReceipt = evaluateCashoutRoutes({
     fiat: defaultFiat,
     inputAsset: defaultAsset,
@@ -29,6 +30,7 @@ export default async function HomePage() {
     userRegion: defaultRegion,
     market,
     swapQuotes,
+    nowIso: new Date().toISOString(),
   });
 
   return <TakeHomeApp initialReceipt={initialReceipt} />;

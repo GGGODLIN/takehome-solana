@@ -13,8 +13,12 @@ import type {
 
 export const CALCULATOR_VERSION = '1.0.0' as const;
 export const MAX_ALLOWED_SPREAD_PCT = 5.0;
+/** Snapshots older than 15 minutes (or recorded fallback) are flagged stale / view-only for live execution. */
+export const MAX_LIVE_SNAPSHOT_AGE_MS = 15 * 60 * 1000;
 /** Standard Solana base + priority fee allowance in SOL for optional swap + 2 transfers. */
 export const ESTIMATED_SOLANA_NETWORK_FEE_SOL = 0.00015;
+/** Guard against absurd / corrupted upstream prices that could overflow finite JS numbers. */
+const MAX_REASONABLE_LOCAL_VALUE = 1e12;
 
 export interface EvaluateCashoutParams {
   fiat: FiatCode;
@@ -24,7 +28,7 @@ export interface EvaluateCashoutParams {
   userRegion?: string;
   market: MarketSnapshot;
   swapQuotes?: JupiterSwapQuote[];
-  /** Override clock for deterministic offline replay tests. */
+  /** Explicit evaluation timestamp (online routes pass `new Date().toISOString()`; offline replay passes `receipt.evaluatedAt`). */
   nowIso?: string;
   quoteId?: string;
 }
@@ -66,6 +70,9 @@ export function describeExclusionReasons(
       case 'STALE_OR_ANOMALY_TICKER':
         parts.push(`CoinGecko flagged ${route.exchangeName} ${route.sellAsset}/${route.fiat} as stale or anomalous.`);
         break;
+      case 'MISSING_SPREAD':
+        parts.push(`CoinGecko omitted bid-ask spread for ${route.exchangeName} ${route.sellAsset}/${route.fiat}; refusing unverified execution cost.`);
+        break;
       case 'ANOMALY_NEGATIVE_SPREAD':
         parts.push(
           `Quarantined crossed orderbook: CoinGecko reported a negative spread (${ticker?.bidAskSpreadPct?.toFixed(2)}%).`,
@@ -77,7 +84,7 @@ export function describeExclusionReasons(
         );
         break;
       case 'DEPTH_UNKNOWN':
-        parts.push(`Orderbook -2% depth is missing or $0 on CoinGecko — cannot verify your sell will fill safely.`);
+        parts.push(`Orderbook -2% depth or USD valuation is missing/$0 on CoinGecko — cannot verify your sell will fill safely.`);
         break;
       case 'DEPTH_LIMIT_EXCEEDED':
         parts.push(
@@ -92,6 +99,9 @@ export function describeExclusionReasons(
         break;
       case 'BELOW_WITHDRAWAL_FEE':
         parts.push(`Net payout after exchange fees is <= 0 (${route.withdrawalMethod}).`);
+        break;
+      case 'INVALID_QUOTE_MATH':
+        parts.push(`Upstream ticker produced non-finite or out-of-range math and was quarantined fail-closed.`);
         break;
     }
   }
@@ -123,14 +133,14 @@ function findMatchingSwapQuote(
   );
 }
 
-function getAssetUsdPrice(market: MarketSnapshot, asset: CashoutAsset): number {
+function getAssetUsdPrice(market: MarketSnapshot, asset: CashoutAsset): number | null {
   const coinId = CASHOUT_ASSETS[asset].coingeckoId;
   const fromSimple = market.simplePrices[coinId]?.usd;
   if (typeof fromSimple === 'number' && Number.isFinite(fromSimple) && fromSimple > 0) {
     return fromSimple;
   }
   if (asset === 'USDC' || asset === 'USDT') return 1;
-  return 0;
+  return null;
 }
 
 function getSolInFiat(market: MarketSnapshot, fiat: FiatCode): number {
@@ -141,10 +151,18 @@ function getSolInFiat(market: MarketSnapshot, fiat: FiatCode): number {
   }
   const solUsd = getAssetUsdPrice(market, 'SOL');
   const usdcFiat = market.simplePrices['usd-coin']?.[key];
-  if (solUsd > 0 && typeof usdcFiat === 'number' && usdcFiat > 0) {
+  if (solUsd !== null && solUsd > 0 && typeof usdcFiat === 'number' && Number.isFinite(usdcFiat) && usdcFiat > 0) {
     return solUsd * usdcFiat;
   }
   return 0;
+}
+
+function computeMarketStale(market: MarketSnapshot, evaluatedAtIso: string): boolean {
+  if (market.sourceTier === 'recorded-snapshot') return true;
+  const fetchedMs = Date.parse(market.fetchedAt);
+  const evalMs = Date.parse(evaluatedAtIso);
+  if (!Number.isFinite(fetchedMs) || !Number.isFinite(evalMs)) return true;
+  return evalMs - fetchedMs > MAX_LIVE_SNAPSHOT_AGE_MS || market.cacheAgeMs > MAX_LIVE_SNAPSHOT_AGE_MS;
 }
 
 export function evaluateCashoutRoutes(params: EvaluateCashoutParams): QuoteReceipt {
@@ -152,7 +170,9 @@ export function evaluateCashoutRoutes(params: EvaluateCashoutParams): QuoteRecei
   const swapQuotes = params.swapQuotes ?? [];
   const userRegion = (params.userRegion ?? 'GLOBAL').trim().toUpperCase();
   const evaluatedAt = params.nowIso ?? market.fetchedAt;
-  const quoteId = params.quoteId ?? `th-${fiat.toLowerCase()}-${inputAsset.toLowerCase()}-${evaluatedAt.replace(/[^0-9]/g, '').slice(0, 14)}`;
+  const quoteId =
+    params.quoteId ??
+    `th-${fiat.toLowerCase()}-${inputAsset.toLowerCase()}-${evaluatedAt.replace(/[^0-9]/g, '').slice(0, 14)}`;
 
   if (!Number.isFinite(inputAmount) || inputAmount <= 0) {
     throw new Error('Cashout inputAmount must be a finite positive number.');
@@ -162,6 +182,7 @@ export function evaluateCashoutRoutes(params: EvaluateCashoutParams): QuoteRecei
   const nowDate = evaluatedAt.slice(0, 10);
   const solInFiat = getSolInFiat(market, fiat);
   const networkFeeLocal = ESTIMATED_SOLANA_NETWORK_FEE_SOL * solInFiat;
+  const marketStale = computeMarketStale(market, evaluatedAt);
 
   const evaluations: RouteEvaluation[] = [];
   const usedTickers: ExchangeTickerSnapshot[] = [];
@@ -205,15 +226,21 @@ export function evaluateCashoutRoutes(params: EvaluateCashoutParams): QuoteRecei
     if (!ticker) {
       reasons.push('MISSING_TICKER');
     } else {
-      if (ticker.isStale || ticker.isAnomaly || !Number.isFinite(ticker.last) || ticker.last <= 0) {
+      if (
+        ticker.isStale ||
+        ticker.isAnomaly ||
+        !Number.isFinite(ticker.last) ||
+        ticker.last <= 0 ||
+        ticker.last > MAX_REASONABLE_LOCAL_VALUE
+      ) {
         reasons.push('STALE_OR_ANOMALY_TICKER');
       }
-      if (ticker.bidAskSpreadPct !== null && Number.isFinite(ticker.bidAskSpreadPct)) {
-        if (ticker.bidAskSpreadPct < 0) {
-          reasons.push('ANOMALY_NEGATIVE_SPREAD');
-        } else if (ticker.bidAskSpreadPct > MAX_ALLOWED_SPREAD_PCT) {
-          reasons.push('ANOMALY_EXTREME_SPREAD');
-        }
+      if (ticker.bidAskSpreadPct === null || !Number.isFinite(ticker.bidAskSpreadPct)) {
+        reasons.push('MISSING_SPREAD');
+      } else if (ticker.bidAskSpreadPct < 0) {
+        reasons.push('ANOMALY_NEGATIVE_SPREAD');
+      } else if (ticker.bidAskSpreadPct > MAX_ALLOWED_SPREAD_PCT) {
+        reasons.push('ANOMALY_EXTREME_SPREAD');
       }
     }
 
@@ -232,12 +259,10 @@ export function evaluateCashoutRoutes(params: EvaluateCashoutParams): QuoteRecei
         if (!Number.isFinite(quoteInHuman) || quoteInHuman <= 0 || !Number.isFinite(quoteOutHuman) || quoteOutHuman <= 0) {
           reasons.push('SWAP_UNAVAILABLE');
         } else {
-          // Scale linearly if quote was fetched for exact or reference amount
           sellAmount = (inputAmount / quoteInHuman) * quoteOutHuman;
-          // Estimate swap execution cost relative to reference spot price ratio
           const inputUsd = getAssetUsdPrice(market, inputAsset);
           const sellUsd = getAssetUsdPrice(market, route.sellAsset);
-          if (inputUsd > 0 && sellUsd > 0 && ticker && ticker.last > 0) {
+          if (inputUsd !== null && sellUsd !== null && ticker && Number.isFinite(ticker.last) && ticker.last > 0) {
             const idealSellAmount = (inputAmount * inputUsd) / sellUsd;
             const lostSellUnits = Math.max(0, idealSellAmount - sellAmount);
             swapAndNetworkCostLocal = lostSellUnits * ticker.last + networkFeeLocal;
@@ -246,11 +271,20 @@ export function evaluateCashoutRoutes(params: EvaluateCashoutParams): QuoteRecei
       }
     }
 
-    const sellAssetUsd = ticker?.convertedLastUsd ?? getAssetUsdPrice(market, route.sellAsset);
-    const orderSizeUsd = sellAmount * (sellAssetUsd > 0 ? sellAssetUsd : 1);
+    const tickerUsd =
+      ticker?.convertedLastUsd !== null &&
+      ticker?.convertedLastUsd !== undefined &&
+      Number.isFinite(ticker.convertedLastUsd) &&
+      ticker.convertedLastUsd > 0
+        ? ticker.convertedLastUsd
+        : null;
+    const sellAssetUsd = tickerUsd ?? getAssetUsdPrice(market, route.sellAsset);
+    const orderSizeUsd = sellAssetUsd !== null ? sellAmount * sellAssetUsd : Number.NaN;
 
-    if (ticker && !reasons.includes('STALE_OR_ANOMALY_TICKER')) {
+    if (ticker && !reasons.includes('STALE_OR_ANOMALY_TICKER') && !reasons.includes('SWAP_UNAVAILABLE')) {
       if (
+        !Number.isFinite(orderSizeUsd) ||
+        orderSizeUsd <= 0 ||
         ticker.costToMoveDownUsd === null ||
         !Number.isFinite(ticker.costToMoveDownUsd) ||
         ticker.costToMoveDownUsd <= 0
@@ -270,7 +304,12 @@ export function evaluateCashoutRoutes(params: EvaluateCashoutParams): QuoteRecei
     }
 
     let breakdown = null;
-    if (ticker && ticker.last > 0 && !reasons.includes('SWAP_UNAVAILABLE')) {
+    if (
+      ticker &&
+      Number.isFinite(ticker.last) &&
+      ticker.last > 0 &&
+      !reasons.includes('SWAP_UNAVAILABLE')
+    ) {
       const grossLocal = sellAmount * ticker.last;
       const safeSpreadPct =
         ticker.bidAskSpreadPct !== null && Number.isFinite(ticker.bidAskSpreadPct) && ticker.bidAskSpreadPct > 0
@@ -285,26 +324,44 @@ export function evaluateCashoutRoutes(params: EvaluateCashoutParams): QuoteRecei
         afterTakerLocal * ((route.fiatWithdrawalFeeBps ?? 0) / 10_000);
       const netTakeHomeLocal = afterTakerLocal - withdrawalFeeLocal - networkFeeLocal;
 
-      if (netTakeHomeLocal <= 0) {
-        reasons.push('BELOW_WITHDRAWAL_FEE');
+      const allFinite =
+        Number.isFinite(grossLocal) &&
+        Number.isFinite(halfSpreadCostLocal) &&
+        Number.isFinite(takerFeeLocal) &&
+        Number.isFinite(withdrawalFeeLocal) &&
+        Number.isFinite(swapAndNetworkCostLocal) &&
+        Number.isFinite(netTakeHomeLocal) &&
+        grossLocal <= MAX_REASONABLE_LOCAL_VALUE &&
+        netTakeHomeLocal <= MAX_REASONABLE_LOCAL_VALUE;
+
+      if (!allFinite) {
+        reasons.push('INVALID_QUOTE_MATH');
+      } else {
+        if (netTakeHomeLocal <= 0) {
+          reasons.push('BELOW_WITHDRAWAL_FEE');
+        }
+
+        const depthHeadroomMultiple =
+          ticker.costToMoveDownUsd !== null &&
+          Number.isFinite(ticker.costToMoveDownUsd) &&
+          ticker.costToMoveDownUsd > 0 &&
+          Number.isFinite(orderSizeUsd) &&
+          orderSizeUsd > 0
+            ? roundMoney(ticker.costToMoveDownUsd / orderSizeUsd, 2)
+            : null;
+
+        breakdown = {
+          grossLocal: roundMoney(grossLocal, 2),
+          halfSpreadCostLocal: roundMoney(halfSpreadCostLocal, 2),
+          takerFeeLocal: roundMoney(takerFeeLocal, 2),
+          withdrawalFeeLocal: roundMoney(withdrawalFeeLocal, 2),
+          swapAndNetworkCostLocal: roundMoney(swapAndNetworkCostLocal, 2),
+          netTakeHomeLocal: roundMoney(netTakeHomeLocal, 2),
+          effectiveRatePerInputUnit: roundMoney(netTakeHomeLocal / inputAmount, 4),
+          orderSizeUsd: Number.isFinite(orderSizeUsd) ? roundMoney(orderSizeUsd, 2) : 0,
+          depthHeadroomMultiple,
+        };
       }
-
-      const depthHeadroomMultiple =
-        ticker.costToMoveDownUsd !== null && ticker.costToMoveDownUsd > 0 && orderSizeUsd > 0
-          ? roundMoney(ticker.costToMoveDownUsd / orderSizeUsd, 2)
-          : null;
-
-      breakdown = {
-        grossLocal: roundMoney(grossLocal, 2),
-        halfSpreadCostLocal: roundMoney(halfSpreadCostLocal, 2),
-        takerFeeLocal: roundMoney(takerFeeLocal, 2),
-        withdrawalFeeLocal: roundMoney(withdrawalFeeLocal, 2),
-        swapAndNetworkCostLocal: roundMoney(swapAndNetworkCostLocal, 2),
-        netTakeHomeLocal: roundMoney(netTakeHomeLocal, 2),
-        effectiveRatePerInputUnit: roundMoney(netTakeHomeLocal / inputAmount, 4),
-        orderSizeUsd: roundMoney(orderSizeUsd, 2),
-        depthHeadroomMultiple,
-      };
     }
 
     const isQuarantined = reasons.length > 0;
@@ -320,7 +377,9 @@ export function evaluateCashoutRoutes(params: EvaluateCashoutParams): QuoteRecei
       status: isQuarantined ? 'QUARANTINED' : 'RANKED',
       quoteMode: 'INDICATIVE_ONLY',
       exclusionReasons: reasons,
-      exclusionSummary: isQuarantined ? describeExclusionReasons(reasons, route, ticker, orderSizeUsd) : null,
+      exclusionSummary: isQuarantined
+        ? describeExclusionReasons(reasons, route, ticker, Number.isFinite(orderSizeUsd) ? orderSizeUsd : 0)
+        : null,
       routeDef: route,
       ticker,
       swapQuote,
@@ -332,7 +391,7 @@ export function evaluateCashoutRoutes(params: EvaluateCashoutParams): QuoteRecei
 
   const rankedRoutes = evaluations
     .filter((e) => e.status === 'RANKED' && e.breakdown !== null)
-    .sort((a, b) => (b.breakdown!.netTakeHomeLocal - a.breakdown!.netTakeHomeLocal) || a.routeKey.localeCompare(b.routeKey));
+    .sort((a, b) => b.breakdown!.netTakeHomeLocal - a.breakdown!.netTakeHomeLocal || a.routeKey.localeCompare(b.routeKey));
 
   const quarantinedRoutes = evaluations
     .filter((e) => e.status === 'QUARANTINED')
@@ -344,9 +403,7 @@ export function evaluateCashoutRoutes(params: EvaluateCashoutParams): QuoteRecei
   const worstNet = worstRoute?.breakdown?.netTakeHomeLocal ?? null;
 
   const bestDirectSol =
-    inputAsset === 'SOL'
-      ? rankedRoutes.find((r) => !r.requiresSwap && r.sellAsset === 'SOL') ?? null
-      : null;
+    inputAsset === 'SOL' ? rankedRoutes.find((r) => !r.requiresSwap && r.sellAsset === 'SOL') ?? null : null;
 
   for (const r of rankedRoutes) {
     if (worstNet !== null && r.breakdown) {
@@ -360,8 +417,7 @@ export function evaluateCashoutRoutes(params: EvaluateCashoutParams): QuoteRecei
     }
   }
 
-  const spreadSavingsLocal =
-    bestNet !== null && worstNet !== null ? roundMoney(bestNet - worstNet, 2) : null;
+  const spreadSavingsLocal = bestNet !== null && worstNet !== null ? roundMoney(bestNet - worstNet, 2) : null;
 
   const bestSwapRoute = rankedRoutes.find((r) => r.requiresSwap) ?? null;
   const bestSwapVsDirectSavingsLocal =
@@ -394,6 +450,7 @@ export function evaluateCashoutRoutes(params: EvaluateCashoutParams): QuoteRecei
     quoteId,
     evaluatedAt,
     quoteMode: 'INDICATIVE_ONLY',
+    marketStale,
     input: {
       fiat,
       inputAsset,
@@ -434,10 +491,23 @@ export interface ReplayCheckResult {
 }
 
 /**
- * Re-executes `evaluateCashoutRoutes()` strictly from the embedded snapshot inside a downloaded
- * `QuoteReceipt` and checks exact deterministic parity across every ranked and quarantined route.
+ * Strictly re-executes `evaluateCashoutRoutes()` from the embedded snapshot inside a downloaded
+ * `QuoteReceipt` and compares EVERY ranked breakdown field, EVERY quarantined route's exact
+ * `exclusionReasons`, summary metrics, and version bindings.
  */
 export function replayQuoteReceipt(receipt: QuoteReceipt): ReplayCheckResult {
+  const mismatches: string[] = [];
+
+  if (receipt.schemaVersion !== '1.0.0') {
+    mismatches.push(`schemaVersion mismatch: expected 1.0.0, got ${String(receipt.schemaVersion)}`);
+  }
+  if (receipt.calculatorVersion !== CALCULATOR_VERSION) {
+    mismatches.push(`calculatorVersion mismatch: expected ${CALCULATOR_VERSION}, got ${String(receipt.calculatorVersion)}`);
+  }
+  if (receipt.configVersion !== CONFIG_VERSION) {
+    mismatches.push(`configVersion mismatch: expected ${CONFIG_VERSION}, got ${String(receipt.configVersion)}`);
+  }
+
   const market: MarketSnapshot = {
     schemaVersion: '1.0.0',
     sourceTier: receipt.marketSource.sourceTier,
@@ -460,7 +530,6 @@ export function replayQuoteReceipt(receipt: QuoteReceipt): ReplayCheckResult {
     quoteId: receipt.quoteId,
   });
 
-  const mismatches: string[] = [];
   if (recomputed.summary.bestRouteKey !== receipt.summary.bestRouteKey) {
     mismatches.push(
       `bestRouteKey mismatch: expected ${receipt.summary.bestRouteKey}, got ${recomputed.summary.bestRouteKey}`,
@@ -471,24 +540,82 @@ export function replayQuoteReceipt(receipt: QuoteReceipt): ReplayCheckResult {
       `bestNetTakeHomeLocal mismatch: expected ${receipt.summary.bestNetTakeHomeLocal}, got ${recomputed.summary.bestNetTakeHomeLocal}`,
     );
   }
+  if (recomputed.summary.worstNetTakeHomeLocal !== receipt.summary.worstNetTakeHomeLocal) {
+    mismatches.push(
+      `worstNetTakeHomeLocal mismatch: expected ${receipt.summary.worstNetTakeHomeLocal}, got ${recomputed.summary.worstNetTakeHomeLocal}`,
+    );
+  }
+  if (recomputed.summary.spreadSavingsLocal !== receipt.summary.spreadSavingsLocal) {
+    mismatches.push(
+      `spreadSavingsLocal mismatch: expected ${receipt.summary.spreadSavingsLocal}, got ${recomputed.summary.spreadSavingsLocal}`,
+    );
+  }
+  if (recomputed.summary.totalConsideredRoutes !== receipt.summary.totalConsideredRoutes) {
+    mismatches.push(
+      `totalConsideredRoutes mismatch: expected ${receipt.summary.totalConsideredRoutes}, got ${recomputed.summary.totalConsideredRoutes}`,
+    );
+  }
+  if (recomputed.summary.headline !== receipt.summary.headline) {
+    mismatches.push(`headline mismatch: expected "${receipt.summary.headline}", got "${recomputed.summary.headline}"`);
+  }
+
   if (recomputed.rankedRoutes.length !== receipt.rankedRoutes.length) {
     mismatches.push(
       `rankedRoutes count mismatch: expected ${receipt.rankedRoutes.length}, got ${recomputed.rankedRoutes.length}`,
     );
-  }
-  for (let i = 0; i < Math.min(recomputed.rankedRoutes.length, receipt.rankedRoutes.length); i++) {
-    const exp = receipt.rankedRoutes[i]!;
-    const got = recomputed.rankedRoutes[i]!;
-    if (exp.routeKey !== got.routeKey || exp.breakdown?.netTakeHomeLocal !== got.breakdown?.netTakeHomeLocal) {
-      mismatches.push(
-        `ranked[${i}] mismatch: expected ${exp.routeKey}=${exp.breakdown?.netTakeHomeLocal}, got ${got.routeKey}=${got.breakdown?.netTakeHomeLocal}`,
-      );
+  } else {
+    for (let i = 0; i < receipt.rankedRoutes.length; i++) {
+      const exp = receipt.rankedRoutes[i]!;
+      const got = recomputed.rankedRoutes[i]!;
+      if (exp.routeKey !== got.routeKey || exp.exchangeId !== got.exchangeId || exp.requiresSwap !== got.requiresSwap) {
+        mismatches.push(`ranked[${i}] identity mismatch: expected ${exp.routeKey}, got ${got.routeKey}`);
+        continue;
+      }
+      const eb = exp.breakdown;
+      const gb = got.breakdown;
+      if (!eb || !gb) {
+        mismatches.push(`ranked[${i}] missing breakdown`);
+        continue;
+      }
+      const fields: Array<keyof typeof eb> = [
+        'grossLocal',
+        'halfSpreadCostLocal',
+        'takerFeeLocal',
+        'withdrawalFeeLocal',
+        'swapAndNetworkCostLocal',
+        'netTakeHomeLocal',
+        'effectiveRatePerInputUnit',
+        'orderSizeUsd',
+        'depthHeadroomMultiple',
+      ];
+      for (const f of fields) {
+        if (eb[f] !== gb[f]) {
+          mismatches.push(`ranked[${i}] (${exp.routeKey}).${f} mismatch: expected ${eb[f]}, got ${gb[f]}`);
+        }
+      }
     }
   }
+
   if (recomputed.quarantinedRoutes.length !== receipt.quarantinedRoutes.length) {
     mismatches.push(
       `quarantinedRoutes count mismatch: expected ${receipt.quarantinedRoutes.length}, got ${recomputed.quarantinedRoutes.length}`,
     );
+  } else {
+    for (let i = 0; i < receipt.quarantinedRoutes.length; i++) {
+      const exp = receipt.quarantinedRoutes[i]!;
+      const got = recomputed.quarantinedRoutes[i]!;
+      if (exp.routeKey !== got.routeKey) {
+        mismatches.push(`quarantined[${i}] routeKey mismatch: expected ${exp.routeKey}, got ${got.routeKey}`);
+        continue;
+      }
+      const expReasons = [...(exp.exclusionReasons ?? [])].sort().join(',');
+      const gotReasons = [...got.exclusionReasons].sort().join(',');
+      if (expReasons !== gotReasons) {
+        mismatches.push(
+          `quarantined[${i}] (${exp.routeKey}) exclusionReasons mismatch: expected [${expReasons}], got [${gotReasons}]`,
+        );
+      }
+    }
   }
 
   return {

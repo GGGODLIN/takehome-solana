@@ -7,55 +7,82 @@ const PRO_BASE = 'https://pro-api.coingecko.com/api/v3';
 const PUBLIC_BASE = 'https://api.coingecko.com/api/v3';
 
 const CACHE_TTL_MS = 5 * 60 * 1000;
+const FALLBACK_CACHE_TTL_MS = 60 * 1000;
 const AUTH_CIRCUIT_COOLDOWN_MS = 10 * 60 * 1000;
 const UPSTREAM_TIMEOUT_MS = 10_000;
 
 const COINS: Array<'usd-coin' | 'tether' | 'solana'> = ['usd-coin', 'tether', 'solana'];
 
+const GLOBAL_EXCHANGE_IDS = new Set([
+  'kraken',
+  'gdax',
+  'okex',
+  'bybit_spot',
+  'binance',
+  'bitstamp',
+  'bitvavo',
+]);
+
 interface RawCoinGeckoTicker {
-  base?: string;
-  target?: string;
-  market?: { name?: string; identifier?: string };
-  last?: number;
-  converted_last?: { usd?: number };
-  bid_ask_spread_percentage?: number | null;
-  cost_to_move_down_usd?: number | null;
-  converted_volume?: { usd?: number };
-  is_stale?: boolean;
-  is_anomaly?: boolean;
-  timestamp?: string | null;
-  trade_url?: string | null;
+  base?: unknown;
+  target?: unknown;
+  market?: { name?: unknown; identifier?: unknown };
+  last?: unknown;
+  converted_last?: { usd?: unknown };
+  bid_ask_spread_percentage?: unknown;
+  cost_to_move_down_usd?: unknown;
+  converted_volume?: { usd?: unknown };
+  is_stale?: unknown;
+  is_anomaly?: unknown;
+  timestamp?: unknown;
+  trade_url?: unknown;
 }
 
 interface RawCoinGeckoTickersResponse {
-  tickers?: RawCoinGeckoTicker[];
+  tickers?: unknown;
 }
 
 interface CacheState {
   snapshot: MarketSnapshot | null;
   fetchedAtMs: number;
+  ttlMs: number;
   inFlight: Promise<MarketSnapshot> | null;
   proBlockedUntilMs: number;
+  demoBlockedUntilMs: number;
 }
 
 const state: CacheState = {
   snapshot: null,
   fetchedAtMs: 0,
+  ttlMs: CACHE_TTL_MS,
   inFlight: null,
   proBlockedUntilMs: 0,
+  demoBlockedUntilMs: 0,
 };
 
-function getApiKeyConfig(): { key: string; tier: 'pro' | 'demo' | 'public' } {
-  const proKey = process.env.COINGECKO_API_KEY?.trim();
-  if (proKey) {
-    const forceDemo = process.env.COINGECKO_KEY_TIER?.toLowerCase() === 'demo';
-    return { key: proKey, tier: forceDemo ? 'demo' : 'pro' };
+function getApiKeys(): { proKey: string; demoKey: string } {
+  const tierHint = (process.env.COINGECKO_API_TIER ?? process.env.COINGECKO_KEY_TIER ?? '').trim().toLowerCase();
+  const primaryKey = process.env.COINGECKO_API_KEY?.trim() ?? '';
+  const explicitDemoKey = process.env.COINGECKO_DEMO_API_KEY?.trim() ?? '';
+
+  if (tierHint === 'demo') {
+    return {
+      proKey: '',
+      demoKey: explicitDemoKey || primaryKey,
+    };
   }
-  const demoKey = process.env.COINGECKO_DEMO_API_KEY?.trim();
-  if (demoKey) {
-    return { key: demoKey, tier: 'demo' };
+  return {
+    proKey: primaryKey,
+    demoKey: explicitDemoKey,
+  };
+}
+
+class UpstreamHttpError extends Error {
+  readonly status: number;
+  constructor(status: number) {
+    super(`CoinGecko HTTP ${status}`);
+    this.status = status;
   }
-  return { key: '', tier: 'public' };
 }
 
 async function fetchJson<T>(url: string, headers: Record<string, string>): Promise<T> {
@@ -69,21 +96,42 @@ async function fetchJson<T>(url: string, headers: Record<string, string>): Promi
   });
 
   if (!response.ok) {
-    const err = new Error(`CoinGecko HTTP ${response.status}`);
-    (err as Error & { status?: number }).status = response.status;
-    throw err;
+    throw new UpstreamHttpError(response.status);
   }
 
   return (await response.json()) as T;
+}
+
+function validateSimplePrices(raw: unknown): MarketSnapshot['simplePrices'] {
+  if (!raw || typeof raw !== 'object') {
+    throw new Error('Invalid CoinGecko simple/price payload.');
+  }
+  const obj = raw as Record<string, unknown>;
+  const out: MarketSnapshot['simplePrices'] = {
+    'usd-coin': {},
+    tether: {},
+    solana: {},
+  };
+  for (const coin of COINS) {
+    const entry = obj[coin];
+    if (entry && typeof entry === 'object') {
+      for (const [k, v] of Object.entries(entry as Record<string, unknown>)) {
+        if (typeof v === 'number' && Number.isFinite(v) && v > 0) {
+          out[coin][k.toLowerCase()] = v;
+        }
+      }
+    }
+  }
+  return out;
 }
 
 function normalizeTicker(
   coinId: 'usd-coin' | 'tether' | 'solana',
   raw: RawCoinGeckoTicker,
 ): ExchangeTickerSnapshot | null {
-  const exchangeId = raw.market?.identifier?.trim();
-  const target = raw.target?.trim().toUpperCase();
-  if (!exchangeId || !target || typeof raw.last !== 'number' || !Number.isFinite(raw.last)) {
+  const exchangeId = typeof raw.market?.identifier === 'string' ? raw.market.identifier.trim() : '';
+  const target = typeof raw.target === 'string' ? raw.target.trim().toUpperCase() : '';
+  if (!exchangeId || !target || typeof raw.last !== 'number' || !Number.isFinite(raw.last) || raw.last <= 0) {
     return null;
   }
   if (!FIAT_ORDER.includes(target as (typeof FIAT_ORDER)[number])) {
@@ -92,13 +140,13 @@ function normalizeTicker(
 
   return {
     exchangeId,
-    exchangeName: raw.market?.name?.trim() || exchangeId,
+    exchangeName: typeof raw.market?.name === 'string' && raw.market.name.trim() ? raw.market.name.trim() : exchangeId,
     coinId,
-    base: raw.base?.trim().toUpperCase() || coinId,
+    base: typeof raw.base === 'string' && raw.base.trim() ? raw.base.trim().toUpperCase() : coinId,
     target,
     last: raw.last,
     convertedLastUsd:
-      typeof raw.converted_last?.usd === 'number' && Number.isFinite(raw.converted_last.usd)
+      typeof raw.converted_last?.usd === 'number' && Number.isFinite(raw.converted_last.usd) && raw.converted_last.usd > 0
         ? raw.converted_last.usd
         : null,
     bidAskSpreadPct:
@@ -120,20 +168,10 @@ function normalizeTicker(
   };
 }
 
-const GLOBAL_EXCHANGE_IDS = new Set([
-  'kraken',
-  'gdax',
-  'okex',
-  'bybit_spot',
-  'binance',
-  'bitstamp',
-  'bitvavo',
-]);
-
 async function fetchLiveFromTier(
   tier: 'pro' | 'demo' | 'public',
   apiKey: string,
-): Promise<MarketSnapshot> {
+): Promise<{ snapshot: MarketSnapshot | null; authFailed: boolean }> {
   const baseUrl = tier === 'pro' ? PRO_BASE : PUBLIC_BASE;
   const headers: Record<string, string> = {};
   if (tier === 'pro' && apiKey) {
@@ -142,8 +180,6 @@ async function fetchLiveFromTier(
     headers['x-cg-demo-api-key'] = apiKey;
   }
 
-  // Split global multi-pair venues from regional fiat venues so Binance/OKX pairs never push
-  // regional TWD/INR/AUD/TRY books off page 1 (CoinGecko caps 100 tickers per page).
   const globalIds = UNIQUE_EXCHANGE_IDS.filter((id) => GLOBAL_EXCHANGE_IDS.has(id));
   const regionalIds = UNIQUE_EXCHANGE_IDS.filter((id) => !GLOBAL_EXCHANGE_IDS.has(id));
   const exchangeBatches = [globalIds, regionalIds].filter((b) => b.length > 0);
@@ -161,21 +197,40 @@ async function fetchLiveFromTier(
     }
   }
 
-  const [simplePrices, ...tickerResponses] = await Promise.all([
-    fetchJson<MarketSnapshot['simplePrices']>(simpleUrl, headers),
+  const settled = await Promise.allSettled([
+    fetchJson<unknown>(simpleUrl, headers),
     ...tickerTasks.map((task) => fetchJson<RawCoinGeckoTickersResponse>(task.url, headers)),
   ]);
+
+  let authFailed = false;
+  let anyFailed = false;
+  for (const res of settled) {
+    if (res.status === 'rejected') {
+      anyFailed = true;
+      const reason = res.reason;
+      if (reason instanceof UpstreamHttpError && (reason.status === 401 || reason.status === 403)) {
+        authFailed = true;
+      }
+    }
+  }
+
+  if (anyFailed) {
+    return { snapshot: null, authFailed };
+  }
+
+  const simpleRes = settled[0] as PromiseFulfilledResult<unknown>;
+  const simplePrices = validateSimplePrices(simpleRes.value);
 
   const deduped = new Map<string, ExchangeTickerSnapshot>();
   for (let i = 0; i < tickerTasks.length; i++) {
     const coinId = tickerTasks[i]!.coinId;
-    const rows = tickerResponses[i]?.tickers ?? [];
-    for (const raw of rows) {
+    const tickerRes = settled[i + 1] as PromiseFulfilledResult<RawCoinGeckoTickersResponse>;
+    const rawList = Array.isArray(tickerRes.value?.tickers) ? (tickerRes.value.tickers as RawCoinGeckoTicker[]) : [];
+    for (const raw of rawList) {
       const normalized = normalizeTicker(coinId, raw);
       if (!normalized) continue;
       const key = `${normalized.exchangeId}|${normalized.coinId}|${normalized.target}`;
       const existing = deduped.get(key);
-      // Prefer highest-volume market if an exchange exposes duplicate base symbols
       if (!existing || (normalized.volumeUsd ?? 0) > (existing.volumeUsd ?? 0)) {
         deduped.set(key, normalized);
       }
@@ -184,14 +239,17 @@ async function fetchLiveFromTier(
 
   const nowMs = Date.now();
   return {
-    schemaVersion: '1.0.0',
-    sourceTier: tier === 'pro' ? 'pro' : 'demo',
-    fetchedAt: new Date(nowMs).toISOString(),
-    expiresAt: new Date(nowMs + CACHE_TTL_MS).toISOString(),
-    cacheAgeMs: 0,
-    simplePrices,
-    tickers: Array.from(deduped.values()),
-    warnings: [],
+    authFailed: false,
+    snapshot: {
+      schemaVersion: '1.0.0',
+      sourceTier: tier === 'pro' ? 'pro' : 'demo',
+      fetchedAt: new Date(nowMs).toISOString(),
+      expiresAt: new Date(nowMs + CACHE_TTL_MS).toISOString(),
+      cacheAgeMs: 0,
+      simplePrices,
+      tickers: Array.from(deduped.values()),
+      warnings: [],
+    },
   };
 }
 
@@ -214,62 +272,85 @@ export async function loadRecordedMarketSnapshot(): Promise<MarketSnapshot> {
 
 async function refreshSnapshot(): Promise<MarketSnapshot> {
   const warnings: string[] = [];
-  const { key, tier } = getApiKeyConfig();
+  const { proKey, demoKey } = getApiKeys();
   const nowMs = Date.now();
 
-  if (tier === 'pro' && key && nowMs >= state.proBlockedUntilMs) {
-    try {
-      const snap = await fetchLiveFromTier('pro', key);
-      state.snapshot = snap;
+  // Tier 1: Pro Analyst API
+  if (proKey && nowMs >= state.proBlockedUntilMs) {
+    const res = await fetchLiveFromTier('pro', proKey);
+    if (res.snapshot) {
+      state.snapshot = res.snapshot;
       state.fetchedAtMs = Date.now();
-      return snap;
-    } catch (err) {
-      const status = (err as Error & { status?: number }).status;
-      if (status === 401 || status === 403) {
-        state.proBlockedUntilMs = Date.now() + AUTH_CIRCUIT_COOLDOWN_MS;
-        warnings.push('CoinGecko Pro key returned auth error; falling back to public/recorded tier.');
-      } else {
-        warnings.push('CoinGecko Pro upstream temporarily unavailable; trying fallback tier.');
-      }
+      state.ttlMs = CACHE_TTL_MS;
+      return res.snapshot;
+    }
+    if (res.authFailed) {
+      state.proBlockedUntilMs = Date.now() + AUTH_CIRCUIT_COOLDOWN_MS;
+      warnings.push('CoinGecko Pro key returned auth error; falling back to Demo/Public tier.');
+    } else {
+      warnings.push('CoinGecko Pro upstream temporarily unavailable; trying fallback tier.');
     }
   }
 
-  // Fallback 1: Demo / Public CoinGecko API
-  try {
-    const fallbackTier = tier === 'demo' && key ? 'demo' : 'public';
-    const snap = await fetchLiveFromTier(fallbackTier, fallbackTier === 'demo' ? key : '');
-    snap.warnings = [...warnings, ...snap.warnings];
-    state.snapshot = snap;
-    state.fetchedAtMs = Date.now();
-    return snap;
-  } catch {
-    warnings.push('CoinGecko public tier unavailable.');
+  // Tier 2: Demo API (if configured independently)
+  if (demoKey && Date.now() >= state.demoBlockedUntilMs) {
+    const res = await fetchLiveFromTier('demo', demoKey);
+    if (res.snapshot) {
+      res.snapshot.warnings = [...warnings, ...res.snapshot.warnings];
+      state.snapshot = res.snapshot;
+      state.fetchedAtMs = Date.now();
+      state.ttlMs = CACHE_TTL_MS;
+      return res.snapshot;
+    }
+    if (res.authFailed) {
+      state.demoBlockedUntilMs = Date.now() + AUTH_CIRCUIT_COOLDOWN_MS;
+      warnings.push('CoinGecko Demo key returned auth error; trying public tier.');
+    } else {
+      warnings.push('CoinGecko Demo tier unavailable.');
+    }
   }
 
-  // Fallback 2: Stale in-memory cache if available
+  // Tier 3: Public CoinGecko API (no key)
+  const pubRes = await fetchLiveFromTier('public', '');
+  if (pubRes.snapshot) {
+    pubRes.snapshot.warnings = [...warnings, ...pubRes.snapshot.warnings];
+    state.snapshot = pubRes.snapshot;
+    state.fetchedAtMs = Date.now();
+    state.ttlMs = CACHE_TTL_MS;
+    return pubRes.snapshot;
+  }
+  warnings.push('CoinGecko public tier unavailable.');
+
+  // Tier 4: Stale in-memory cache with short retry backoff
   if (state.snapshot) {
+    state.fetchedAtMs = Date.now();
+    state.ttlMs = FALLBACK_CACHE_TTL_MS;
     return {
       ...state.snapshot,
-      cacheAgeMs: Math.max(0, Date.now() - state.fetchedAtMs),
-      warnings: [...warnings, 'Serving last cached CoinGecko snapshot during upstream outage.'],
+      cacheAgeMs: Math.max(0, Date.now() - Date.parse(state.snapshot.fetchedAt)),
+      warnings: [...warnings, 'Serving cached CoinGecko snapshot during upstream outage.'],
     };
   }
 
-  // Fallback 3: Recorded snapshot on disk
+  // Tier 5: Recorded snapshot on disk (cached briefly for 60s to prevent upstream retry storms)
   const recorded = await loadRecordedMarketSnapshot();
   recorded.warnings = [...warnings, ...recorded.warnings];
+  state.snapshot = recorded;
+  state.fetchedAtMs = Date.now();
+  state.ttlMs = FALLBACK_CACHE_TTL_MS;
   return recorded;
 }
 
 /**
- * Returns a fresh or cached 5-minute CoinGecko market snapshot with in-flight request coalescing.
+ * Returns a fresh or cached CoinGecko market snapshot with in-flight request coalescing.
  */
 export async function getMarketSnapshot(options?: { forceRefresh?: boolean }): Promise<MarketSnapshot> {
   const nowMs = Date.now();
-  if (!options?.forceRefresh && state.snapshot && nowMs - state.fetchedAtMs < CACHE_TTL_MS) {
+  if (!options?.forceRefresh && state.snapshot && nowMs - state.fetchedAtMs < state.ttlMs) {
+    const snapTime = Date.parse(state.snapshot.fetchedAt);
     return {
       ...state.snapshot,
-      cacheAgeMs: Math.max(0, nowMs - state.fetchedAtMs),
+      cacheAgeMs: Number.isFinite(snapTime) ? Math.max(0, nowMs - snapTime) : 0,
     };
   }
 

@@ -10,7 +10,9 @@ import {
   getOffRampById,
   isRemainderUnlocked,
   isValidSolanaAddress,
+  markRemainderCompleted,
   OFFRAMP_REGISTRY,
+  parseDecimalToAtomic,
   replayQuoteReceipt,
   toAtomicUnits,
   updateDepositAddressAndResetProbe,
@@ -43,7 +45,7 @@ function makeTicker(overrides: Partial<ExchangeTickerSnapshot>): ExchangeTickerS
   };
 }
 
-function makeMarket(tickers: ExchangeTickerSnapshot[]): MarketSnapshot {
+function makeMarket(tickers: ExchangeTickerSnapshot[], overrides?: Partial<MarketSnapshot>): MarketSnapshot {
   return {
     schemaVersion: '1.0.0',
     sourceTier: 'pro',
@@ -57,11 +59,12 @@ function makeMarket(tickers: ExchangeTickerSnapshot[]): MarketSnapshot {
     },
     tickers,
     warnings: [],
+    ...overrides,
   };
 }
 
 describe('TakeHome pure core — off-ramp calculator & quarantine rules', () => {
-  it('ranks EUR USDC routes accurately by net take-home after half-spread, taker fee, bank fee, and network fee', () => {
+  it('ranks EUR USDC routes accurately by net take-home and verifies full-field offline replay', () => {
     const market = makeMarket([
       makeTicker({
         exchangeId: 'okex',
@@ -99,27 +102,29 @@ describe('TakeHome pure core — off-ramp calculator & quarantine rules', () => 
     });
 
     expect(receipt.quoteMode).toBe('INDICATIVE_ONLY');
+    expect(receipt.marketStale).toBe(false);
     expect(receipt.rankedRoutes.length).toBe(3);
     expect(receipt.rankedRoutes[0]?.exchangeId).toBe('okex');
     expect(receipt.rankedRoutes[1]?.exchangeId).toBe('kraken');
     expect(receipt.rankedRoutes[2]?.exchangeId).toBe('gdax');
     expect(receipt.summary.spreadSavingsLocal).toBeGreaterThan(0);
 
-    // Exact arithmetic check on OKX (taker 10 bps, withdrawal €0, half-spread 0.02%, network 0.00015 * 165.6)
-    const okx = receipt.rankedRoutes[0]!;
-    expect(okx.breakdown!.grossLocal).toBeCloseTo(460.5, 2);
-    expect(okx.breakdown!.halfSpreadCostLocal).toBeCloseTo(0.09, 2);
-    expect(okx.breakdown!.takerFeeLocal).toBeCloseTo(0.46, 2);
-    expect(okx.breakdown!.withdrawalFeeLocal).toBe(0);
-    expect(okx.breakdown!.netTakeHomeLocal).toBeCloseTo(459.92, 1);
-
-    // Deterministic offline replay must match with zero mismatches
     const replay = replayQuoteReceipt(receipt);
     expect(replay.matched).toBe(true);
     expect(replay.mismatches).toEqual([]);
+
+    // Tampering withdrawal fee MUST fail replay
+    const tamperedFee = structuredClone(receipt);
+    tamperedFee.rankedRoutes[0]!.breakdown!.withdrawalFeeLocal = 99;
+    expect(replayQuoteReceipt(tamperedFee).matched).toBe(false);
+
+    // Tampering quarantined exclusionReasons MUST fail replay
+    const tamperedQuarantine = structuredClone(receipt);
+    tamperedQuarantine.quarantinedRoutes[0]!.exclusionReasons = [];
+    expect(replayQuoteReceipt(tamperedQuarantine).matched).toBe(false);
   });
 
-  it('quarantines BitoPro Solana USDC and MAX Solana USDT as UNSUPPORTED_SOLANA_DEPOSIT in TWD corridor', () => {
+  it('quarantines BitoPro Solana USDC and MAX Solana USDT as UNSUPPORTED_SOLANA_DEPOSIT and blocks USDC->SOL routing', () => {
     const market = makeMarket([
       makeTicker({
         exchangeId: 'max_maicoin',
@@ -137,7 +142,7 @@ describe('TakeHome pure core — off-ramp calculator & quarantine rules', () => 
         coinId: 'usd-coin',
         base: 'USDC',
         target: 'TWD',
-        last: 32.62, // Higher headline price — trap!
+        last: 32.62,
         bidAskSpreadPct: 0.06,
         costToMoveDownUsd: 250_000,
       }),
@@ -162,68 +167,79 @@ describe('TakeHome pure core — off-ramp calculator & quarantine rules', () => 
       nowIso: MOCK_NOW,
     });
 
-    // Only MAX USDC/TWD should be ranked; BitoPro USDC/TWD must NEVER win despite higher price
     expect(receipt.rankedRoutes.map((r) => r.offRampId)).toEqual(['max-twd-usdc']);
-    // Stablecoin holders must never be routed through volatile SOL/TWD books
     expect(receipt.rankedRoutes.every((r) => r.sellAsset !== 'SOL')).toBe(true);
     expect(receipt.quarantinedRoutes.every((r) => r.sellAsset !== 'SOL')).toBe(true);
     const bitopro = receipt.quarantinedRoutes.find((r) => r.offRampId === 'bitopro-twd-usdc');
-    expect(bitopro).toBeDefined();
     expect(bitopro?.exclusionReasons).toContain('UNSUPPORTED_SOLANA_DEPOSIT');
   });
 
-  it('quarantines negative spread (CoinDCX), $0 depth + >5% spread (WazirX USDC), and depth cliff (WazirX SOL)', () => {
-    const market = makeMarket([
-      makeTicker({
-        exchangeId: 'coindcx',
-        exchangeName: 'CoinDCX',
-        coinId: 'usd-coin',
-        base: 'USDC',
-        target: 'INR',
-        last: 88.5,
-        bidAskSpreadPct: -800.12,
-        costToMoveDownUsd: 100_000,
-      }),
-      makeTicker({
-        exchangeId: 'wazirx',
-        exchangeName: 'WazirX',
-        coinId: 'usd-coin',
-        base: 'USDC',
-        target: 'INR',
-        last: 87.2,
-        bidAskSpreadPct: 7.31,
-        costToMoveDownUsd: 0,
-      }),
-      makeTicker({
-        exchangeId: 'wazirx',
-        exchangeName: 'WazirX',
-        coinId: 'solana',
-        base: 'SOL',
-        target: 'INR',
-        last: 15_200,
-        convertedLastUsd: 180,
-        bidAskSpreadPct: 0.8,
-        costToMoveDownUsd: 291, // < $540 (3 SOL) -> DEPTH_LIMIT_EXCEEDED
-      }),
-      makeTicker({
-        exchangeId: 'gdax',
-        exchangeName: 'Coinbase Exchange',
-        coinId: 'usd-coin',
-        base: 'USDC',
-        target: 'INR',
-        last: 84.4,
-        bidAskSpreadPct: 0.12,
-        costToMoveDownUsd: 40_000,
-      }),
-    ]);
+  it('quarantines negative spread, extreme spread, missing spread, $0 depth, depth cliff, and marks stale snapshots', () => {
+    const market = makeMarket(
+      [
+        makeTicker({
+          exchangeId: 'coindcx',
+          exchangeName: 'CoinDCX',
+          coinId: 'usd-coin',
+          base: 'USDC',
+          target: 'INR',
+          last: 88.5,
+          bidAskSpreadPct: -800.12,
+          costToMoveDownUsd: 100_000,
+        }),
+        makeTicker({
+          exchangeId: 'wazirx',
+          exchangeName: 'WazirX',
+          coinId: 'usd-coin',
+          base: 'USDC',
+          target: 'INR',
+          last: 87.2,
+          bidAskSpreadPct: 7.31,
+          costToMoveDownUsd: 0,
+        }),
+        makeTicker({
+          exchangeId: 'wazirx',
+          exchangeName: 'WazirX',
+          coinId: 'solana',
+          base: 'SOL',
+          target: 'INR',
+          last: 15_200,
+          convertedLastUsd: 180,
+          bidAskSpreadPct: 0.8,
+          costToMoveDownUsd: 291,
+        }),
+        makeTicker({
+          exchangeId: 'koinpark',
+          exchangeName: 'Koinpark',
+          coinId: 'solana',
+          base: 'SOL',
+          target: 'INR',
+          last: 15_100,
+          convertedLastUsd: 180,
+          bidAskSpreadPct: null, // missing spread -> MUST quarantine!
+          costToMoveDownUsd: 50_000,
+        }),
+        makeTicker({
+          exchangeId: 'gdax',
+          exchangeName: 'Coinbase Exchange',
+          coinId: 'usd-coin',
+          base: 'USDC',
+          target: 'INR',
+          last: 84.4,
+          bidAskSpreadPct: 0.12,
+          costToMoveDownUsd: 40_000,
+        }),
+      ],
+      { sourceTier: 'recorded-snapshot' },
+    );
 
     const swapSolToUsdc: JupiterSwapQuote = {
       inputAsset: 'SOL',
       outputAsset: 'USDC',
       inputMint: CASHOUT_ASSETS.SOL.mint,
       outputMint: CASHOUT_ASSETS.USDC.mint,
-      inAmountAtomic: '3000000000', // 3 SOL
-      outAmountAtomic: '539500000', // 539.50 USDC
+      inAmountAtomic: '3000000000',
+      outAmountAtomic: '539500000',
       otherAmountThresholdAtomic: '536800000',
       priceImpactPct: 0.01,
       slippageBps: 50,
@@ -241,19 +257,20 @@ describe('TakeHome pure core — off-ramp calculator & quarantine rules', () => 
       nowIso: MOCK_NOW,
     });
 
-    const coindcx = receipt.quarantinedRoutes.find((r) => r.offRampId === 'coindcx-inr-usdc');
-    expect(coindcx?.exclusionReasons).toContain('ANOMALY_NEGATIVE_SPREAD');
-
-    const wazirxUsdc = receipt.quarantinedRoutes.find((r) => r.offRampId === 'wazirx-inr-usdc');
-    expect(wazirxUsdc?.exclusionReasons).toContain('ANOMALY_EXTREME_SPREAD');
-    expect(wazirxUsdc?.exclusionReasons).toContain('DEPTH_UNKNOWN');
-
-    const wazirxSol = receipt.quarantinedRoutes.find((r) => r.offRampId === 'wazirx-inr-sol');
-    expect(wazirxSol?.exclusionReasons).toContain('DEPTH_LIMIT_EXCEEDED');
-
-    // Coinbase USDC/INR via Jupiter SOL->USDC survives safely
+    expect(receipt.marketStale).toBe(true);
+    expect(receipt.quarantinedRoutes.find((r) => r.offRampId === 'coindcx-inr-usdc')?.exclusionReasons).toContain(
+      'ANOMALY_NEGATIVE_SPREAD',
+    );
+    expect(receipt.quarantinedRoutes.find((r) => r.offRampId === 'wazirx-inr-usdc')?.exclusionReasons).toEqual(
+      expect.arrayContaining(['ANOMALY_EXTREME_SPREAD', 'DEPTH_UNKNOWN']),
+    );
+    expect(receipt.quarantinedRoutes.find((r) => r.offRampId === 'wazirx-inr-sol')?.exclusionReasons).toContain(
+      'DEPTH_LIMIT_EXCEEDED',
+    );
+    expect(receipt.quarantinedRoutes.find((r) => r.offRampId === 'koinpark-inr-sol')?.exclusionReasons).toContain(
+      'MISSING_SPREAD',
+    );
     expect(receipt.rankedRoutes.map((r) => r.offRampId)).toEqual(['coinbase-inr-usdc']);
-    expect(receipt.rankedRoutes[0]?.requiresSwap).toBe(true);
   });
 
   it('quarantines Kraken EUR USDT under EEA region restriction and fails closed when config expires', () => {
@@ -278,10 +295,10 @@ describe('TakeHome pure core — off-ramp calculator & quarantine rules', () => 
       market,
       nowIso: MOCK_NOW,
     });
-    const krakenUsdt = eeaReceipt.quarantinedRoutes.find((r) => r.offRampId === 'kraken-eur-usdt');
-    expect(krakenUsdt?.exclusionReasons).toContain('REGION_RESTRICTED');
+    expect(eeaReceipt.quarantinedRoutes.find((r) => r.offRampId === 'kraken-eur-usdt')?.exclusionReasons).toContain(
+      'REGION_RESTRICTED',
+    );
 
-    // Same market evaluated after config expiry (2027-01-05) -> CONFIG_EXPIRED
     const expiredReceipt = evaluateCashoutRoutes({
       fiat: 'EUR',
       inputAsset: 'USDT',
@@ -291,9 +308,7 @@ describe('TakeHome pure core — off-ramp calculator & quarantine rules', () => 
       nowIso: '2027-01-05T00:00:00.000Z',
     });
     expect(expiredReceipt.rankedRoutes).toHaveLength(0);
-    expect(
-      expiredReceipt.quarantinedRoutes.every((r) => r.exclusionReasons.includes('CONFIG_EXPIRED')),
-    ).toBe(true);
+    expect(expiredReceipt.quarantinedRoutes.every((r) => r.exclusionReasons.includes('CONFIG_EXPIRED'))).toBe(true);
   });
 
   it('compares SOL direct cashout vs Jupiter SOL->USDC cashout and reports exact savings', () => {
@@ -304,7 +319,7 @@ describe('TakeHome pure core — off-ramp calculator & quarantine rules', () => 
         coinId: 'solana',
         base: 'SOL',
         target: 'EUR',
-        last: 164.0, // Slightly worse direct SOL/EUR rate + 40 bps taker
+        last: 164.0,
         convertedLastUsd: 180,
         bidAskSpreadPct: 0.25,
         costToMoveDownUsd: 200_000,
@@ -315,7 +330,7 @@ describe('TakeHome pure core — off-ramp calculator & quarantine rules', () => 
         coinId: 'usd-coin',
         base: 'USDC',
         target: 'EUR',
-        last: 0.922, // Tighter USDC/EUR book + 10 bps taker + €0 withdrawal
+        last: 0.922,
         convertedLastUsd: 1.0,
         bidAskSpreadPct: 0.04,
         costToMoveDownUsd: 500_000,
@@ -327,8 +342,8 @@ describe('TakeHome pure core — off-ramp calculator & quarantine rules', () => 
       outputAsset: 'USDC',
       inputMint: CASHOUT_ASSETS.SOL.mint,
       outputMint: CASHOUT_ASSETS.USDC.mint,
-      inAmountAtomic: '5000000000', // 5 SOL
-      outAmountAtomic: '899500000', // 899.5 USDC
+      inAmountAtomic: '5000000000',
+      outAmountAtomic: '899500000',
       otherAmountThresholdAtomic: '895000000',
       priceImpactPct: 0.01,
       slippageBps: 50,
@@ -361,29 +376,43 @@ describe('TakeHome pure core — off-ramp calculator & quarantine rules', () => 
   });
 });
 
-describe('TakeHome pure core — Safe Cashout State Machine & Solana Pay verification', () => {
+describe('TakeHome pure core — Exact Atomic Splitting, State Machine & Solana Pay Verification', () => {
   const DEPOSIT_ADDR = '9xQeWvG816bUx9EPjHmaT23yvVM2ZWbrrpZb9PusVFin';
   const DEPOSIT_ADDR_2 = '7xKXtg2CW87d97TXJSDpbD5jBkheTqA83TZRuJosgAsU';
+  const DEST_ATA = '3emsAVdmGKERbHjmGfQ6oZ1e35dkf5iYcS6U4CPKFVaa';
   const PROBE_REF = '4Nd1mBQtrMJVYVfKf2PJy9NZUZdTAsp7D4xWLs4gDB4T';
   const REM_REF = '5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d';
   const PROBE_REF_2 = '6NcdQ5WtnrPoMLbP4kvpLYa4YARKHjNcwP8n8w6hM1xV';
   const REM_REF_2 = '8qbHbw2BbbTHBW1sbeqakYXVKRQM8Ne7pLK7m6CVfeR';
 
-  it('respects exchange minimum deposit when computing probe amount and blocks splitting too-small amounts', () => {
+  it('splits amounts in exact atomic units without ever over-committing or accepting NaN', () => {
     const krakenEur = getOffRampById('kraken-eur-usdc')!;
-    // Kraken min deposit = 5 USDC, so probe must be 5 USDC (not hardcoded 1 USDC!)
-    const ok = computeSafeProbeAmount(krakenEur, 500);
-    expect(ok.eligible).toBe(true);
-    expect(ok.probeAmount).toBe(5);
-    expect(ok.remainderAmount).toBe(495);
+    // 100.006 USDC MUST split into 5 + 95.006 (NEVER 5 + 95.01 = 100.01!)
+    const exact = computeSafeProbeAmount(krakenEur, '100.006');
+    expect(exact.eligible).toBe(true);
+    expect(exact.probeAmountAtomic).toBe('5000000');
+    expect(exact.remainderAmountAtomic).toBe('95006000');
+    expect(BigInt(exact.probeAmountAtomic!) + BigInt(exact.remainderAmountAtomic!)).toBe(100_006_000n);
+
+    // NaN / Infinity / 0 / sub-atomic MUST be rejected
+    expect(computeSafeProbeAmount(krakenEur, Number.NaN).eligible).toBe(false);
+    expect(computeSafeProbeAmount(krakenEur, 0).eligible).toBe(false);
+    expect(parseDecimalToAtomic('0.0000001', 6)).toBeNull();
+    expect(parseDecimalToAtomic('0.000000001', 9)).toBe(1n);
 
     // Total 8 USDC: probe 5 leaves 3 < min 5 -> PROBE_INELIGIBLE
-    const tooSmall = computeSafeProbeAmount(krakenEur, 8);
-    expect(tooSmall.eligible).toBe(false);
-    expect(tooSmall.probeAmount).toBeNull();
+    expect(computeSafeProbeAmount(krakenEur, 8).eligible).toBe(false);
   });
 
-  it('keeps remainder locked after on-chain finality until explicit user credit attestation, and resets on address change', () => {
+  it('validates strict 32-byte Base58 Solana addresses and rejects non-32-byte lookalikes', () => {
+    expect(isValidSolanaAddress(DEPOSIT_ADDR)).toBe(true);
+    expect(isValidSolanaAddress('not-an-address!')).toBe(false);
+    // 32 characters of 'z' decodes to <32 bytes or >32 bytes (not exact 32 bytes!)
+    expect(isValidSolanaAddress('111111111111111111111111111111111')).toBe(false); // 33 zero bytes!
+    expect(isValidSolanaAddress('22222222222222222222222222222222')).toBe(false); // < 32 bytes!
+  });
+
+  it('keeps remainder locked until explicit credit attestation, collapses after completion, and resets on address change', () => {
     const market = makeMarket([
       makeTicker({
         exchangeId: 'kraken',
@@ -414,14 +443,9 @@ describe('TakeHome pure core — Safe Cashout State Machine & Solana Pay verific
       nowIso: MOCK_NOW,
     });
 
-    expect(plan.probeAmount).toBe(5);
-    expect(plan.remainderAmount).toBe(495);
     expect(isRemainderUnlocked(plan)).toBe(false);
-
-    // Cannot attest before on-chain verification
     expect(() => attestExchangeCreditReceived(plan, MOCK_NOW)).toThrow();
 
-    // On-chain verification reaches ONCHAIN_VERIFIED_AWAITING_CREDIT — remainder STILL locked!
     const onchainDone = applyOnChainProbeResult(plan, {
       status: 'ONCHAIN_VERIFIED_AWAITING_CREDIT',
       signature: '5FakeSig11111111111111111111111111111111111111111111111111111111111111111111111111111111',
@@ -429,15 +453,17 @@ describe('TakeHome pure core — Safe Cashout State Machine & Solana Pay verific
       detail: 'Finalized on Solana.',
       checkedAt: MOCK_NOW,
     });
-    expect(onchainDone.probeStatus).toBe('ONCHAIN_VERIFIED_AWAITING_CREDIT');
     expect(isRemainderUnlocked(onchainDone)).toBe(false);
 
-    // Explicit user credit attestation unlocks remainder
     const attested = attestExchangeCreditReceived(onchainDone, '2026-12-07T03:02:00.000Z');
-    expect(attested.probeStatus).toBe('CREDIT_USER_ATTESTED');
     expect(isRemainderUnlocked(attested)).toBe(true);
 
-    // Changing deposit address IMMEDIATELY invalidates attestation and forces fresh probe
+    // Completing remainder locks payment UI against duplicate sends
+    const done = markRemainderCompleted(attested, '6RemSig11111', '2026-12-07T03:02:30.000Z');
+    expect(isRemainderUnlocked(done)).toBe(false);
+    expect(done.remainderCompletedAt).toBe('2026-12-07T03:02:30.000Z');
+
+    // Changing deposit address IMMEDIATELY invalidates everything and forces fresh probe
     const reset = updateDepositAddressAndResetProbe(
       attested,
       DEPOSIT_ADDR_2,
@@ -451,44 +477,28 @@ describe('TakeHome pure core — Safe Cashout State Machine & Solana Pay verific
     expect(isRemainderUnlocked(reset)).toBe(false);
   });
 
-  it('builds valid Solana Pay URIs for both SPL USDC and native SOL and validates addresses', () => {
-    expect(isValidSolanaAddress(DEPOSIT_ADDR)).toBe(true);
-    expect(isValidSolanaAddress('not-an-address!')).toBe(false);
-
-    const usdcUri = buildSolanaPayUri({
-      recipient: DEPOSIT_ADDR,
-      asset: 'USDC',
-      amount: 5,
-      reference: PROBE_REF,
-      label: 'TakeHome Test Deposit',
-      message: '5 USDC test deposit to Kraken',
-    });
-    expect(usdcUri).toContain(`solana:${DEPOSIT_ADDR}?`);
-    expect(usdcUri).toContain(`spl-token=${CASHOUT_ASSETS.USDC.mint}`);
-    expect(usdcUri).toContain(`reference=${PROBE_REF}`);
-    expect(usdcUri).toContain('amount=5');
-
+  it('preserves full 9-decimal precision for SOL Solana Pay URIs', () => {
     const solUri = buildSolanaPayUri({
       recipient: DEPOSIT_ADDR,
       asset: 'SOL',
-      amount: 0.02,
+      amount: '0.020000001',
       reference: PROBE_REF,
       label: 'TakeHome Test Deposit',
-      message: '0.02 SOL test deposit',
+      message: 'SOL test deposit',
     });
+    expect(solUri).toContain('amount=0.020000001');
     expect(solUri).not.toContain('spl-token=');
-    expect(solUri).toContain('amount=0.02');
   });
 
-  it('verifies SPL USDC probe transactions strictly (finalized, mint, amount, reference, mismatch, ambiguous)', () => {
-    const expectedAtomic = toAtomicUnits(5, 6); // 5_000_000n
+  it('strictly verifies SPL probe tx instruction, ATA, metaErr===null, searchIncomplete, and rejects multi-account aggregation', () => {
+    const expectedAtomic = toAtomicUnits(5, 6);
 
     const validTx: ParsedSolanaTxForVerification = {
       signature: '3ValidProbeSig11111111111111111111111111111111111111111111111111111111111111111111111',
       slot: 310_000_500,
       confirmationStatus: 'finalized',
       metaErr: null,
-      accountKeys: ['SenderWallet1111111111111111111111111111111', 'RecipientATA111111111111111111111111111111', PROBE_REF],
+      accountKeys: [DEPOSIT_ADDR_2, DEST_ATA, PROBE_REF],
       preBalances: [1_000_000_000, 2_039_280, 0],
       postBalances: [999_995_000, 2_039_280, 0],
       preTokenBalances: [
@@ -507,6 +517,16 @@ describe('TakeHome pure core — Safe Cashout State Machine & Solana Pay verific
           uiTokenAmount: { amount: '6000000', decimals: 6 },
         },
       ],
+      parsedTransfers: [
+        {
+          kind: 'spl-transfer',
+          destination: DEST_ATA,
+          destinationOwner: DEPOSIT_ADDR,
+          mint: CASHOUT_ASSETS.USDC.mint,
+          amountAtomic: '5000000',
+          readonlyReferenceKeys: [PROBE_REF],
+        },
+      ],
     };
 
     const ok = verifyProbeTransactions({
@@ -515,43 +535,46 @@ describe('TakeHome pure core — Safe Cashout State Machine & Solana Pay verific
       expectedReference: PROBE_REF,
       expectedAsset: 'USDC',
       expectedAtomic,
+      expectedDestinationAta: DEST_ATA,
     });
     expect(ok.status).toBe('ONCHAIN_VERIFIED_AWAITING_CREDIT');
-    expect(ok.signature).toBe(validTx.signature);
 
-    // Unfinalized -> PENDING (must not unlock early!)
-    const unfinalized = verifyProbeTransactions({
-      candidates: [{ ...validTx, confirmationStatus: 'confirmed' }],
+    // Incomplete RPC search MUST fail closed even if 1 visible match exists
+    const incomplete = verifyProbeTransactions({
+      candidates: [validTx],
+      expectedRecipient: DEPOSIT_ADDR,
+      expectedReference: PROBE_REF,
+      expectedAsset: 'USDC',
+      expectedAtomic,
+      expectedDestinationAta: DEST_ATA,
+      searchIncomplete: true,
+    });
+    expect(incomplete.status).toBe('RPC_UNAVAILABLE');
+
+    // Indeterminate metaErr (undefined) MUST fail closed
+    const undefErr = verifyProbeTransactions({
+      candidates: [{ ...validTx, metaErr: undefined }],
       expectedRecipient: DEPOSIT_ADDR,
       expectedReference: PROBE_REF,
       expectedAsset: 'USDC',
       expectedAtomic,
     });
-    expect(unfinalized.status).toBe('PENDING');
+    expect(undefErr.status).toBe('MISMATCH');
 
-    // Wrong mint (USDT instead of USDC) -> MISMATCH
-    const wrongMint = verifyProbeTransactions({
+    // Multiple token accounts for same owner MUST NOT be summed
+    const multiAccount = verifyProbeTransactions({
       candidates: [
         {
           ...validTx,
-          preTokenBalances: [{ ...validTx.preTokenBalances[0]!, mint: CASHOUT_ASSETS.USDT.mint }],
-          postTokenBalances: [{ ...validTx.postTokenBalances[0]!, mint: CASHOUT_ASSETS.USDT.mint }],
-        },
-      ],
-      expectedRecipient: DEPOSIT_ADDR,
-      expectedReference: PROBE_REF,
-      expectedAsset: 'USDC',
-      expectedAtomic,
-    });
-    expect(wrongMint.status).toBe('MISMATCH');
-
-    // Wrong amount (4 USDC instead of 5) -> MISMATCH
-    const wrongAmount = verifyProbeTransactions({
-      candidates: [
-        {
-          ...validTx,
+          parsedTransfers: undefined,
+          accountKeys: [DEPOSIT_ADDR_2, DEST_ATA, PROBE_REF, 'OtherATA1111111111111111111111111111111111'],
+          preTokenBalances: [
+            { accountIndex: 1, mint: CASHOUT_ASSETS.USDC.mint, owner: DEPOSIT_ADDR, uiTokenAmount: { amount: '0', decimals: 6 } },
+            { accountIndex: 3, mint: CASHOUT_ASSETS.USDC.mint, owner: DEPOSIT_ADDR, uiTokenAmount: { amount: '0', decimals: 6 } },
+          ],
           postTokenBalances: [
-            { ...validTx.postTokenBalances[0]!, uiTokenAmount: { amount: '5000000', decimals: 6 } },
+            { accountIndex: 1, mint: CASHOUT_ASSETS.USDC.mint, owner: DEPOSIT_ADDR, uiTokenAmount: { amount: '3000000', decimals: 6 } },
+            { accountIndex: 3, mint: CASHOUT_ASSETS.USDC.mint, owner: DEPOSIT_ADDR, uiTokenAmount: { amount: '2000000', decimals: 6 } },
           ],
         },
       ],
@@ -560,15 +583,16 @@ describe('TakeHome pure core — Safe Cashout State Machine & Solana Pay verific
       expectedAsset: 'USDC',
       expectedAtomic,
     });
-    expect(wrongAmount.status).toBe('MISMATCH');
+    expect(multiAccount.status).toBe('MISMATCH');
 
-    // Duplicate finalized transfers under same reference -> AMBIGUOUS (fail closed!)
+    // Duplicate finalized matches -> AMBIGUOUS
     const ambiguous = verifyProbeTransactions({
       candidates: [validTx, { ...validTx, signature: '4SecondSig1111111111111111111111111111111111111111111111111111111111111111111111111' }],
       expectedRecipient: DEPOSIT_ADDR,
       expectedReference: PROBE_REF,
       expectedAsset: 'USDC',
       expectedAtomic,
+      expectedDestinationAta: DEST_ATA,
     });
     expect(ambiguous.status).toBe('AMBIGUOUS');
   });

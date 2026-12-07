@@ -1,6 +1,6 @@
 'use client';
 
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowDownRight,
   CheckCircle2,
@@ -29,6 +29,8 @@ import { SafeCashoutStepper } from './SafeCashoutStepper';
 interface TakeHomeAppProps {
   initialReceipt: QuoteReceipt;
 }
+
+const USD_INT_FMT = new Intl.NumberFormat('en-US', { maximumFractionDigits: 0 });
 
 const PRESETS: Array<{
   id: string;
@@ -85,6 +87,10 @@ function formatMoney(fiat: FiatCode, value: number): string {
   })}`;
 }
 
+function formatUsdInt(value: number): string {
+  return `$${USD_INT_FMT.format(Math.round(value))}`;
+}
+
 export function TakeHomeApp({ initialReceipt }: TakeHomeAppProps) {
   const [fiat, setFiat] = useState<FiatCode>(initialReceipt.input.fiat);
   const [asset, setAsset] = useState<CashoutAsset>(initialReceipt.input.inputAsset);
@@ -98,42 +104,67 @@ export function TakeHomeApp({ initialReceipt }: TakeHomeAppProps) {
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [showQuarantine, setShowQuarantine] = useState(true);
 
+  const quoteReqIdRef = useRef(0);
+  const quoteAbortRef = useRef<AbortController | null>(null);
+
   // Optional privacy-preserving read-only wallet lookup (POST only)
   const [showWalletLookup, setShowWalletLookup] = useState(false);
   const [walletAddr, setWalletAddr] = useState('');
   const [walletLoading, setWalletLoading] = useState(false);
   const [walletBalances, setWalletBalances] = useState<{
+    address: string;
     sol: number;
+    solSpendable: number;
     usdc: number;
     usdt: number;
   } | null>(null);
   const [walletError, setWalletError] = useState<string | null>(null);
+  const walletReqIdRef = useRef(0);
 
   const fetchQuote = useCallback(
     async (nextFiat: FiatCode, nextAsset: CashoutAsset, nextAmount: number, nextRegion: string) => {
       if (!Number.isFinite(nextAmount) || nextAmount <= 0) return;
+
+      // Cancel any in-flight older request so out-of-order responses never overwrite newer selections
+      quoteAbortRef.current?.abort();
+      const controller = new AbortController();
+      quoteAbortRef.current = controller;
+      const reqId = ++quoteReqIdRef.current;
+
       setLoading(true);
       setErrorMsg(null);
       try {
         const res = await fetch(
           `/api/quote?fiat=${encodeURIComponent(nextFiat)}&asset=${encodeURIComponent(nextAsset)}&amount=${encodeURIComponent(String(nextAmount))}&region=${encodeURIComponent(nextRegion)}`,
-          { cache: 'no-store' },
+          { cache: 'no-store', signal: controller.signal },
         );
         const data = (await res.json()) as QuoteReceipt & { error?: string };
+        if (quoteReqIdRef.current !== reqId) return;
         if (!res.ok || data.error) {
           setErrorMsg(data.error ?? 'Failed to fetch live quote.');
           return;
         }
         setReceipt(data);
         setSelectedRouteKey(data.summary.bestRouteKey);
-      } catch {
+      } catch (err) {
+        if (err instanceof DOMException && err.name === 'AbortError') return;
+        if (quoteReqIdRef.current !== reqId) return;
         setErrorMsg('Network error while loading quote.');
       } finally {
-        setLoading(false);
+        if (quoteReqIdRef.current === reqId) {
+          setLoading(false);
+        }
       }
     },
     [],
   );
+
+  // Cleanup active request on unmount
+  useEffect(() => {
+    return () => {
+      quoteAbortRef.current?.abort();
+    };
+  }, []);
 
   // Sync URL query params if opened from a Solana Blink external-link
   useEffect(() => {
@@ -149,7 +180,7 @@ export function TakeHomeApp({ initialReceipt }: TakeHomeAppProps) {
       Number.isFinite(qAmt) &&
       qAmt > 0
     ) {
-      const nextRegion = qFiat === 'EUR' ? 'EEA' : 'GLOBAL';
+      const nextRegion = qFiat === 'EUR' ? 'EEA' : qFiat === 'TWD' ? 'TW' : 'GLOBAL';
       setFiat(qFiat);
       setAsset(qAsset);
       setAmountInput(String(qAmt));
@@ -159,6 +190,15 @@ export function TakeHomeApp({ initialReceipt }: TakeHomeAppProps) {
   }, [fetchQuote]);
 
   const numericAmount = Number(amountInput);
+
+  const isQuoteInSync =
+    !loading &&
+    !errorMsg &&
+    receipt.input.fiat === fiat &&
+    receipt.input.inputAsset === asset &&
+    receipt.input.userRegion === region &&
+    Number.isFinite(numericAmount) &&
+    Math.abs(receipt.input.inputAmount - numericAmount) < 1e-9;
 
   const selectedRoute: RouteEvaluation | null = useMemo(() => {
     if (receipt.rankedRoutes.length === 0) return null;
@@ -186,33 +226,56 @@ export function TakeHomeApp({ initialReceipt }: TakeHomeAppProps) {
     void fetchQuote(preset.fiat, preset.asset, preset.amount, preset.region);
   };
 
+  const handleWalletAddressChange = (next: string) => {
+    walletReqIdRef.current += 1;
+    setWalletAddr(next);
+    setWalletBalances(null);
+    setWalletError(null);
+    setWalletLoading(false);
+  };
+
   const handleWalletLookup = async () => {
-    if (!isValidSolanaAddress(walletAddr)) {
-      setWalletError('Please enter a valid Base58 Solana public address.');
+    const trimmed = walletAddr.trim();
+    if (!isValidSolanaAddress(trimmed)) {
+      setWalletError('Please enter a valid 32-byte Base58 Solana public address.');
       return;
     }
+    const reqId = ++walletReqIdRef.current;
     setWalletLoading(true);
     setWalletError(null);
+    setWalletBalances(null);
     try {
       const res = await fetch('/api/wallet-balances', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ walletAddress: walletAddr.trim() }),
+        body: JSON.stringify({ walletAddress: trimmed }),
       });
-      const data = (await res.json()) as { sol?: number; usdc?: number; usdt?: number; error?: string };
+      const data = (await res.json()) as {
+        sol?: number;
+        solSpendable?: number;
+        usdc?: number;
+        usdt?: number;
+        error?: string;
+      };
+      if (walletReqIdRef.current !== reqId) return;
       if (!res.ok || data.error) {
         setWalletError(data.error ?? 'Could not read balances.');
         return;
       }
       setWalletBalances({
+        address: trimmed,
         sol: data.sol ?? 0,
+        solSpendable: data.solSpendable ?? 0,
         usdc: data.usdc ?? 0,
         usdt: data.usdt ?? 0,
       });
     } catch {
+      if (walletReqIdRef.current !== reqId) return;
       setWalletError('Network error while checking balances.');
     } finally {
-      setWalletLoading(false);
+      if (walletReqIdRef.current === reqId) {
+        setWalletLoading(false);
+      }
     }
   };
 
@@ -259,7 +322,9 @@ export function TakeHomeApp({ initialReceipt }: TakeHomeAppProps) {
               rel="noreferrer"
               className="inline-flex items-center gap-2 rounded-full border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 shadow-2xs transition hover:border-teal-300 hover:text-teal-800"
             >
-              <span className="h-2 w-2 rounded-full bg-emerald-500" />
+              <span
+                className={`h-2 w-2 rounded-full ${receipt.marketStale ? 'bg-amber-500' : 'bg-emerald-500'}`}
+              />
               <span>
                 CoinGecko {receipt.marketSource.sourceTier === 'pro' ? 'Pro API' : receipt.marketSource.sourceTier}
               </span>
@@ -337,14 +402,17 @@ export function TakeHomeApp({ initialReceipt }: TakeHomeAppProps) {
                         type="button"
                         onClick={() => {
                           setAsset(a);
-                          const defaultAmt = a === 'SOL' && numericAmount > 50 ? 3 : a !== 'SOL' && numericAmount < 20 ? 500 : numericAmount;
+                          const defaultAmt =
+                            a === 'SOL' && numericAmount > 50
+                              ? 3
+                              : a !== 'SOL' && numericAmount < 20
+                                ? 500
+                                : numericAmount;
                           setAmountInput(String(defaultAmt));
                           void fetchQuote(fiat, a, defaultAmt, region);
                         }}
                         className={`rounded-lg px-3 py-1.5 text-xs font-bold transition ${
-                          asset === a
-                            ? 'bg-white text-teal-800 shadow-2xs'
-                            : 'text-slate-600 hover:text-slate-900'
+                          asset === a ? 'bg-white text-teal-800 shadow-2xs' : 'text-slate-600 hover:text-slate-900'
                         }`}
                       >
                         {a}
@@ -445,7 +513,7 @@ export function TakeHomeApp({ initialReceipt }: TakeHomeAppProps) {
                     <input
                       type="text"
                       value={walletAddr}
-                      onChange={(e) => setWalletAddr(e.target.value)}
+                      onChange={(e) => handleWalletAddressChange(e.target.value)}
                       placeholder="Paste public Solana address (read-only POST)"
                       className="font-mono-num flex-1 rounded-lg border border-slate-300 px-2.5 py-1.5 text-xs"
                     />
@@ -459,29 +527,35 @@ export function TakeHomeApp({ initialReceipt }: TakeHomeAppProps) {
                     </button>
                   </div>
                   {walletError && <p className="text-xs text-red-600">{walletError}</p>}
-                  {walletBalances && (
-                    <div className="flex flex-wrap gap-2">
-                      {(
-                        [
-                          { a: 'USDC' as CashoutAsset, val: walletBalances.usdc },
-                          { a: 'SOL' as CashoutAsset, val: walletBalances.sol },
-                          { a: 'USDT' as CashoutAsset, val: walletBalances.usdt },
-                        ]
-                      ).map((b) => (
-                        <button
-                          key={b.a}
-                          type="button"
-                          disabled={b.val <= 0}
-                          onClick={() => {
-                            setAsset(b.a);
-                            setAmountInput(String(b.val));
-                            void fetchQuote(fiat, b.a, b.val, region);
-                          }}
-                          className="font-mono-num rounded-lg border border-teal-200 bg-teal-50 px-2.5 py-1 text-xs font-semibold text-teal-900 hover:bg-teal-100 disabled:opacity-40"
-                        >
-                          Use {b.val} {b.a}
-                        </button>
-                      ))}
+                  {walletBalances && walletBalances.address === walletAddr.trim() && (
+                    <div className="space-y-1.5">
+                      <div className="flex flex-wrap gap-2">
+                        {(
+                          [
+                            { a: 'USDC' as CashoutAsset, val: walletBalances.usdc, label: `${walletBalances.usdc} USDC` },
+                            {
+                              a: 'SOL' as CashoutAsset,
+                              val: walletBalances.solSpendable,
+                              label: `${walletBalances.solSpendable} SOL (keeps 0.002 fee)`,
+                            },
+                            { a: 'USDT' as CashoutAsset, val: walletBalances.usdt, label: `${walletBalances.usdt} USDT` },
+                          ]
+                        ).map((b) => (
+                          <button
+                            key={b.a}
+                            type="button"
+                            disabled={b.val <= 0}
+                            onClick={() => {
+                              setAsset(b.a);
+                              setAmountInput(String(b.val));
+                              void fetchQuote(fiat, b.a, b.val, region);
+                            }}
+                            className="font-mono-num rounded-lg border border-teal-200 bg-teal-50 px-2.5 py-1 text-xs font-semibold text-teal-900 hover:bg-teal-100 disabled:opacity-40"
+                          >
+                            Use {b.label}
+                          </button>
+                        ))}
+                      </div>
                     </div>
                   )}
                 </div>
@@ -566,35 +640,35 @@ export function TakeHomeApp({ initialReceipt }: TakeHomeAppProps) {
                       </a>
                     </div>
                     <dl className="mt-3 space-y-2 text-sm">
-                      <div className="flex justify-between">
+                      <div className="flex items-center justify-between gap-4">
                         <dt className="text-slate-600">
                           Gross value at CoinGecko {selectedRoute.sellAsset}/{selectedRoute.fiat} ({selectedRoute.ticker?.last})
                         </dt>
-                        <dd className="font-mono-num font-semibold text-slate-900">
+                        <dd className="font-mono-num shrink-0 whitespace-nowrap font-semibold text-slate-900">
                           {formatMoney(receipt.input.fiat, selectedRoute.breakdown.grossLocal)}
                         </dd>
                       </div>
-                      <div className="flex justify-between">
+                      <div className="flex items-center justify-between gap-4">
                         <dt className="text-slate-600">
                           Estimated market-sell half-spread ({selectedRoute.ticker?.bidAskSpreadPct?.toFixed(2) ?? '0.00'}% book spread)
                         </dt>
-                        <dd className="font-mono-num text-rose-700">
+                        <dd className="font-mono-num shrink-0 whitespace-nowrap text-rose-700">
                           −{formatMoney(receipt.input.fiat, selectedRoute.breakdown.halfSpreadCostLocal)}
                         </dd>
                       </div>
-                      <div className="flex justify-between">
+                      <div className="flex items-center justify-between gap-4">
                         <dt className="text-slate-600">
                           {selectedRoute.exchangeName} spot taker fee ({(selectedRoute.routeDef.takerFeeBps / 100).toFixed(2)}%)
                         </dt>
-                        <dd className="font-mono-num text-rose-700">
+                        <dd className="font-mono-num shrink-0 whitespace-nowrap text-rose-700">
                           −{formatMoney(receipt.input.fiat, selectedRoute.breakdown.takerFeeLocal)}
                         </dd>
                       </div>
-                      <div className="flex justify-between">
+                      <div className="flex items-center justify-between gap-4">
                         <dt className="text-slate-600">
                           Bank payout fee ({selectedRoute.routeDef.withdrawalMethod})
                         </dt>
-                        <dd className="font-mono-num text-rose-700">
+                        <dd className="font-mono-num shrink-0 whitespace-nowrap text-rose-700">
                           −{formatMoney(receipt.input.fiat, selectedRoute.breakdown.withdrawalFeeLocal)}
                         </dd>
                       </div>
@@ -603,7 +677,7 @@ export function TakeHomeApp({ initialReceipt }: TakeHomeAppProps) {
                           Orderbook <span className="font-mono-num">-2%</span> depth headroom
                         </dt>
                         <dd className="font-mono-num shrink-0 whitespace-nowrap font-semibold text-teal-800">
-                          ${Math.round(selectedRoute.ticker?.costToMoveDownUsd ?? 0).toLocaleString()} (
+                          {formatUsdInt(selectedRoute.ticker?.costToMoveDownUsd ?? 0)} (
                           {selectedRoute.breakdown.depthHeadroomMultiple ?? '—'}x sell)
                         </dd>
                       </div>
@@ -637,9 +711,7 @@ export function TakeHomeApp({ initialReceipt }: TakeHomeAppProps) {
                     <ShieldAlert className="h-5 w-5 text-amber-700" />
                     Fail-Closed Protection Triggered for {receipt.input.fiat}
                   </div>
-                  <p className="mt-2 text-sm leading-relaxed text-amber-950">
-                    {receipt.summary.headline}
-                  </p>
+                  <p className="mt-2 text-sm leading-relaxed text-amber-950">{receipt.summary.headline}</p>
                   <p className="mt-2 text-xs text-amber-900">
                     Instead of showing you a broken or illiquid quote, TakeHome quarantined all{' '}
                     <span className="font-mono-num font-bold">{receipt.quarantinedRoutes.length}</span> venues below
@@ -684,7 +756,7 @@ export function TakeHomeApp({ initialReceipt }: TakeHomeAppProps) {
               <table className="w-full min-w-[680px] border-collapse text-left text-sm">
                 <thead>
                   <tr className="border-b border-slate-200 text-xs font-semibold uppercase tracking-wider text-slate-500">
-                    <th className="py-2.5 pr-4">Venue & Path</th>
+                    <th className="py-2.5 pr-4">Venue &amp; Path</th>
                     <th className="py-2.5 pr-4">Book Spread</th>
                     <th className="py-2.5 pr-4">-2% Depth</th>
                     <th className="py-2.5 pr-4">Taker + Bank Fee</th>
@@ -698,9 +770,7 @@ export function TakeHomeApp({ initialReceipt }: TakeHomeAppProps) {
                       <tr
                         key={r.routeKey}
                         onClick={() => setSelectedRouteKey(r.routeKey)}
-                        className={`cursor-pointer transition ${
-                          isSelected ? 'bg-teal-50/70' : 'hover:bg-slate-50'
-                        }`}
+                        className={`cursor-pointer transition ${isSelected ? 'bg-teal-50/70' : 'hover:bg-slate-50'}`}
                       >
                         <td className="py-3.5 pr-4">
                           <div className="flex items-center gap-2">
@@ -727,7 +797,7 @@ export function TakeHomeApp({ initialReceipt }: TakeHomeAppProps) {
                             : '—'}
                         </td>
                         <td className="font-mono-num py-3.5 pr-4 text-slate-700">
-                          ${Math.round(r.ticker?.costToMoveDownUsd ?? 0).toLocaleString()}
+                          {formatUsdInt(r.ticker?.costToMoveDownUsd ?? 0)}
                         </td>
                         <td className="py-3.5 pr-4 text-xs text-slate-600">
                           <span className="font-mono-num">{(r.routeDef.takerFeeBps / 100).toFixed(2)}%</span> ·{' '}
@@ -814,9 +884,7 @@ export function TakeHomeApp({ initialReceipt }: TakeHomeAppProps) {
                         </span>
                         <span>
                           -2% Depth:{' '}
-                          {q.ticker.costToMoveDownUsd !== null
-                            ? `$${Math.round(q.ticker.costToMoveDownUsd).toLocaleString()}`
-                            : 'null'}
+                          {q.ticker.costToMoveDownUsd !== null ? formatUsdInt(q.ticker.costToMoveDownUsd) : 'null'}
                         </span>
                       </div>
                     )}
@@ -829,7 +897,12 @@ export function TakeHomeApp({ initialReceipt }: TakeHomeAppProps) {
 
         {/* Guided 3-Step Safe Cashout Stepper */}
         {selectedRoute && (
-          <SafeCashoutStepper route={selectedRoute} inputAmount={receipt.input.inputAmount} />
+          <SafeCashoutStepper
+            route={selectedRoute}
+            inputAmount={receipt.input.inputAmount}
+            quoteOutOfSync={!isQuoteInSync}
+            marketStale={receipt.marketStale}
+          />
         )}
 
         {/* Solana Actions (Blink) + Offline Verification Strip */}
@@ -837,7 +910,7 @@ export function TakeHomeApp({ initialReceipt }: TakeHomeAppProps) {
           <div className="rounded-2xl border border-slate-200 bg-white p-5 shadow-2xs">
             <div className="flex items-center gap-2 text-xs font-bold uppercase tracking-wider text-teal-700">
               <Info className="h-4 w-4" />
-              Solana Actions (Blink) Endpoint
+              Solana Actions (Blink v2.4.2) Endpoint
             </div>
             <p className="mt-1.5 text-sm text-slate-600">
               Share a live cashout check directly in any Solana Actions-compatible client — zero deposit addresses or

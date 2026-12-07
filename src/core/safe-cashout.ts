@@ -1,62 +1,124 @@
+import { CASHOUT_ASSETS } from './offramp-registry';
+import { formatAtomicToDecimal, parseDecimalToAtomic } from './solana-pay';
 import type { OffRampRouteDef, ProbeVerificationStatus, RouteEvaluation, SafeCashoutPlan } from './types';
 
-function roundAmount(value: number, decimals: number): number {
-  const factor = 10 ** Math.min(decimals, 6);
-  return Math.round((value + Number.EPSILON) * factor) / factor;
+export interface SafeProbeCalculation {
+  eligible: boolean;
+  totalAtomic: string | null;
+  probeAmountAtomic: string | null;
+  probeAmount: number | null;
+  remainderAmountAtomic: string | null;
+  remainderAmount: number | null;
+  reason: string;
 }
 
 /**
- * Computes a safe probe deposit amount that respects the exchange's verified minimum deposit.
- * Never blindly hardcodes 1 USDC / 0.02 SOL when an exchange's minimum is higher (e.g., Kraken 5 USDC).
+ * Computes a safe probe deposit amount in exact atomic `bigint` units, respecting the exchange's
+ * verified minimum deposit. Guarantees `probeAtomic + remainderAtomic === totalAtomic` with zero
+ * floating-point over-commitment.
  */
 export function computeSafeProbeAmount(
   routeDef: OffRampRouteDef,
-  totalSellAmount: number,
-): { eligible: boolean; probeAmount: number | null; remainderAmount: number | null; reason: string } {
+  totalSellAmount: number | string,
+): SafeProbeCalculation {
+  const assetMeta = CASHOUT_ASSETS[routeDef.sellAsset];
+
   if (routeDef.solanaDepositSupport !== 'supported') {
     return {
       eligible: false,
+      totalAtomic: null,
+      probeAmountAtomic: null,
       probeAmount: null,
+      remainderAmountAtomic: null,
       remainderAmount: null,
       reason: `Direct Solana deposit is not verified for ${routeDef.exchangeName} ${routeDef.sellAsset}.`,
     };
   }
-  if (routeDef.minimumDepositAsset === null || routeDef.minimumDepositAsset <= 0) {
+  if (
+    routeDef.minimumDepositAsset === null ||
+    !Number.isFinite(routeDef.minimumDepositAsset) ||
+    routeDef.minimumDepositAsset <= 0
+  ) {
     return {
       eligible: false,
+      totalAtomic: null,
+      probeAmountAtomic: null,
       probeAmount: null,
+      remainderAmountAtomic: null,
       remainderAmount: null,
       reason: `Minimum deposit for ${routeDef.exchangeName} ${routeDef.sellAsset} is not verified; check the exchange deposit page first.`,
     };
   }
 
-  const defaultSmallProbe = routeDef.sellAsset === 'SOL' ? 0.02 : 1;
-  const probeAmount = roundAmount(Math.max(defaultSmallProbe, routeDef.minimumDepositAsset), routeDef.sellAsset === 'SOL' ? 4 : 2);
-  const remainderAmount = roundAmount(totalSellAmount - probeAmount, routeDef.sellAsset === 'SOL' ? 4 : 2);
-
-  if (remainderAmount <= 0) {
+  const totalAtomic = parseDecimalToAtomic(totalSellAmount, assetMeta.decimals);
+  if (totalAtomic === null) {
     return {
       eligible: false,
+      totalAtomic: null,
+      probeAmountAtomic: null,
       probeAmount: null,
+      remainderAmountAtomic: null,
       remainderAmount: null,
-      reason: `Total amount (${totalSellAmount} ${routeDef.sellAsset}) is not larger than the required ${probeAmount} ${routeDef.sellAsset} test deposit; send as a single carefully verified transfer instead of splitting.`,
+      reason: `Invalid cashout amount for ${routeDef.sellAsset} (must be positive and within ${assetMeta.decimals} decimals).`,
     };
   }
 
-  if (remainderAmount < routeDef.minimumDepositAsset) {
+  const minDepositAtomic = parseDecimalToAtomic(routeDef.minimumDepositAsset, assetMeta.decimals);
+  const defaultSmallProbeAtomic = parseDecimalToAtomic(
+    routeDef.sellAsset === 'SOL' ? '0.02' : '1',
+    assetMeta.decimals,
+  );
+  if (minDepositAtomic === null || defaultSmallProbeAtomic === null) {
     return {
       eligible: false,
+      totalAtomic: totalAtomic.toString(),
+      probeAmountAtomic: null,
       probeAmount: null,
+      remainderAmountAtomic: null,
       remainderAmount: null,
-      reason: `After sending the ${probeAmount} ${routeDef.sellAsset} test deposit, the remaining ${remainderAmount} ${routeDef.sellAsset} would fall below ${routeDef.exchangeName}'s minimum deposit (${routeDef.minimumDepositAsset} ${routeDef.sellAsset}).`,
+      reason: 'Could not compute atomic minimum deposit.',
     };
   }
 
+  const probeAtomic = minDepositAtomic > defaultSmallProbeAtomic ? minDepositAtomic : defaultSmallProbeAtomic;
+  const remainderAtomic = totalAtomic - probeAtomic;
+  const probeStr = formatAtomicToDecimal(probeAtomic, assetMeta.decimals);
+  const totalStr = formatAtomicToDecimal(totalAtomic, assetMeta.decimals);
+
+  if (remainderAtomic <= 0n) {
+    return {
+      eligible: false,
+      totalAtomic: totalAtomic.toString(),
+      probeAmountAtomic: null,
+      probeAmount: null,
+      remainderAmountAtomic: null,
+      remainderAmount: null,
+      reason: `Total amount (${totalStr} ${routeDef.sellAsset}) is not larger than the required ${probeStr} ${routeDef.sellAsset} test deposit; send as a single carefully verified transfer instead of splitting.`,
+    };
+  }
+
+  if (remainderAtomic < minDepositAtomic) {
+    const remStr = formatAtomicToDecimal(remainderAtomic, assetMeta.decimals);
+    return {
+      eligible: false,
+      totalAtomic: totalAtomic.toString(),
+      probeAmountAtomic: null,
+      probeAmount: null,
+      remainderAmountAtomic: null,
+      remainderAmount: null,
+      reason: `After sending the ${probeStr} ${routeDef.sellAsset} test deposit, the remaining ${remStr} ${routeDef.sellAsset} would fall below ${routeDef.exchangeName}'s minimum deposit (${routeDef.minimumDepositAsset} ${routeDef.sellAsset}).`,
+    };
+  }
+
+  const remStr = formatAtomicToDecimal(remainderAtomic, assetMeta.decimals);
   return {
     eligible: true,
-    probeAmount,
-    remainderAmount,
-    reason: `Test deposit of ${probeAmount} ${routeDef.sellAsset} meets ${routeDef.exchangeName}'s ${routeDef.minimumDepositAsset} ${routeDef.sellAsset} minimum and leaves ${remainderAmount} ${routeDef.sellAsset} for the remainder.`,
+    totalAtomic: totalAtomic.toString(),
+    probeAmountAtomic: probeAtomic.toString(),
+    probeAmount: Number(probeStr),
+    remainderAmountAtomic: remainderAtomic.toString(),
+    remainderAmount: Number(remStr),
+    reason: `Test deposit of ${probeStr} ${routeDef.sellAsset} meets ${routeDef.exchangeName}'s ${routeDef.minimumDepositAsset} ${routeDef.sellAsset} minimum and leaves ${remStr} ${routeDef.sellAsset} for the remainder.`,
   };
 }
 
@@ -64,7 +126,7 @@ export function createSafeCashoutPlan(params: {
   planId: string;
   mode: 'real' | 'simulated_walkthrough';
   route: RouteEvaluation;
-  totalSellAmount: number;
+  totalSellAmount: number | string;
   depositAddress: string;
   probeReference: string;
   remainderReference: string;
@@ -73,20 +135,29 @@ export function createSafeCashoutPlan(params: {
   if (params.probeReference === params.remainderReference) {
     throw new Error('probeReference and remainderReference must be distinct.');
   }
+  const assetMeta = CASHOUT_ASSETS[params.route.sellAsset];
   const probeCalc = computeSafeProbeAmount(params.route.routeDef, params.totalSellAmount);
+  const totalAtomic =
+    probeCalc.totalAtomic ?? parseDecimalToAtomic(params.totalSellAmount, assetMeta.decimals)?.toString() ?? '0';
+  const totalHuman =
+    totalAtomic !== '0' ? Number(formatAtomicToDecimal(BigInt(totalAtomic), assetMeta.decimals)) : 0;
 
   return {
     schemaVersion: '1.0.0',
     planId: params.planId,
     mode: params.mode,
+    routeKey: params.route.routeKey,
     offRampId: params.route.offRampId,
     exchangeName: params.route.exchangeName,
     fiat: params.route.fiat,
     inputAsset: params.route.inputAsset,
     sellAsset: params.route.sellAsset,
     requiresSwap: params.route.requiresSwap,
-    totalSellAmount: params.totalSellAmount,
+    totalSellAmountAtomic: totalAtomic,
+    totalSellAmount: totalHuman,
+    probeAmountAtomic: probeCalc.probeAmountAtomic,
     probeAmount: probeCalc.probeAmount,
+    remainderAmountAtomic: probeCalc.remainderAmountAtomic,
     remainderAmount: probeCalc.remainderAmount,
     depositAddress: params.depositAddress.trim(),
     depositNetwork: 'solana',
@@ -100,6 +171,7 @@ export function createSafeCashoutPlan(params: {
     probeDetail: probeCalc.reason,
     creditAttestedAt: null,
     remainderSentSignature: null,
+    remainderCompletedAt: null,
     updatedAt: params.nowIso,
   };
 }
@@ -110,8 +182,9 @@ export function isRemainderUnlocked(plan: SafeCashoutPlan): boolean {
     plan.probeStatus === 'CREDIT_USER_ATTESTED' &&
     plan.creditAttestedAt !== null &&
     plan.probeSignature !== null &&
-    plan.remainderAmount !== null &&
-    plan.remainderAmount > 0
+    plan.remainderAmountAtomic !== null &&
+    BigInt(plan.remainderAmountAtomic) > 0n &&
+    plan.remainderCompletedAt === null
   );
 }
 
@@ -167,6 +240,26 @@ export function attestExchangeCreditReceived(plan: SafeCashoutPlan, nowIso: stri
 }
 
 /**
+ * Marks the remainder transfer / bank withdrawal checklist completed so reloading the page
+ * does not re-expose the already-paid remainder QR code.
+ */
+export function markRemainderCompleted(
+  plan: SafeCashoutPlan,
+  signature: string | null,
+  nowIso: string,
+): SafeCashoutPlan {
+  if (!isRemainderUnlocked(plan)) {
+    throw new Error('Cannot complete remainder before Step 2 exchange credit attestation.');
+  }
+  return {
+    ...plan,
+    remainderSentSignature: signature,
+    remainderCompletedAt: nowIso,
+    updatedAt: nowIso,
+  };
+}
+
+/**
  * Any change to the destination address invalidates any prior probe verification and forces a fresh probe
  * with a brand-new reference keypair.
  */
@@ -189,12 +282,13 @@ export function updateDepositAddressAndResetProbe(
     depositAddress: trimmed,
     probeReference: newProbeReference,
     remainderReference: newRemainderReference,
-    probeStatus: plan.probeAmount !== null ? 'PROBE_REQUIRED' : 'PROBE_INELIGIBLE',
+    probeStatus: plan.probeAmountAtomic !== null ? 'PROBE_REQUIRED' : 'PROBE_INELIGIBLE',
     probeSignature: null,
     probeSlot: null,
     probeCheckedAt: null,
     creditAttestedAt: null,
     remainderSentSignature: null,
+    remainderCompletedAt: null,
     probeDetail: 'Deposit address changed — previous test confirmation cleared. Run a fresh test deposit first.',
     updatedAt: nowIso,
   };

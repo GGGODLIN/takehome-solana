@@ -10,13 +10,15 @@ export type ExclusionReasonCode =
   | 'CONFIG_EXPIRED'
   | 'MISSING_TICKER'
   | 'STALE_OR_ANOMALY_TICKER'
+  | 'MISSING_SPREAD'
   | 'ANOMALY_NEGATIVE_SPREAD'
   | 'ANOMALY_EXTREME_SPREAD'
   | 'DEPTH_UNKNOWN'
   | 'DEPTH_LIMIT_EXCEEDED'
   | 'SWAP_UNAVAILABLE'
   | 'BELOW_MIN_DEPOSIT'
-  | 'BELOW_WITHDRAWAL_FEE';
+  | 'BELOW_WITHDRAWAL_FEE'
+  | 'INVALID_QUOTE_MATH';
 
 export interface CashoutAssetMeta {
   symbol: CashoutAsset;
@@ -158,6 +160,8 @@ export interface QuoteReceipt {
   quoteId: string;
   evaluatedAt: string;
   quoteMode: 'INDICATIVE_ONLY';
+  /** True when market snapshot is recorded-fallback or older than live freshness threshold. */
+  marketStale: boolean;
   input: {
     fiat: FiatCode;
     inputAsset: CashoutAsset;
@@ -206,14 +210,19 @@ export interface SafeCashoutPlan {
   schemaVersion: '1.0.0';
   planId: string;
   mode: 'real' | 'simulated_walkthrough';
+  routeKey: string;
   offRampId: string;
   exchangeName: string;
   fiat: FiatCode;
   inputAsset: CashoutAsset;
   sellAsset: CashoutAsset;
   requiresSwap: boolean;
+  /** Exact atomic integer string for sell quantity (prevents floating-point drift). */
+  totalSellAmountAtomic: string;
   totalSellAmount: number;
+  probeAmountAtomic: string | null;
   probeAmount: number | null;
+  remainderAmountAtomic: string | null;
   remainderAmount: number | null;
   depositAddress: string;
   depositNetwork: 'solana';
@@ -227,5 +236,6 @@ export interface SafeCashoutPlan {
   probeDetail: string;
   creditAttestedAt: string | null;
   remainderSentSignature: string | null;
+  remainderCompletedAt: string | null;
   updatedAt: string;
 }

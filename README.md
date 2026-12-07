@@ -53,7 +53,7 @@ Market data powered by **[CoinGecko API](https://www.coingecko.com/en/api)**.
    - Verifies test deposits via `POST /api/verify-probe` (`getSignaturesForAddress` + `getTransaction` at `finalized` commitment), checking `meta.err === null`, exact `recipient`/ATA, exact `mint`, and exact atomic amount.
    - **Two-Stage Safety Gate**: On-chain finality only reaches `ONCHAIN_VERIFIED_AWAITING_CREDIT`. The remainder stays locked until the user explicitly confirms the test deposit appears in their exchange's available balance (`CREDIT_USER_ATTESTED`). Changing the deposit address immediately invalidates prior confirmation.
 3. **Solana Actions (Blinks) (`src/app/actions.json/route.ts`, `src/app/api/actions/takehome/route.ts`)**:
-   - Spec-compliant v2.1.3 `/actions.json` and `/api/actions/takehome` endpoints with CORS headers (`X-Action-Version`, `X-Blockchain-Ids`) returning live CoinGecko-backed cashout summaries and private `external-link` handoff (zero PII or personal deposit addresses in URLs).
+   - Spec-compliant v2.4.2 `/actions.json` and `/api/actions/takehome` endpoints with CORS headers (`X-Action-Version`, `X-Blockchain-Ids`, `Access-Control-Expose-Headers`) returning live CoinGecko-backed cashout summaries and strictly validated private `external-link` handoff (zero PII or personal deposit addresses in URLs).
 4. **Optional Privacy-Preserving Balance Lookup (`POST /api/wallet-balances`)**:
    - Accepts a public Solana address strictly via POST body (never in GET query strings or logs) to auto-fill SOL/USDC/USDT balances from Solana RPC.
 
