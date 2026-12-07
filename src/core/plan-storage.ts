@@ -31,7 +31,9 @@ export const FIRST_TERMINAL_KEY_PREFIX = 'takehome_first_terminal_v1:';
 
 const HEX_DIGITS = '0123456789abcdef';
 const TRIE_HEX_LEN = 12; // 48-bit epoch ms (exact 1ms resolution)
-const BIRTH_TRIE_HEX_LEN = 16; // 48-bit bornMs + 16-bit persisted slot seq (100% R19 backward-compatible; multi-ref leaves eliminate hash collisions!)
+const BIRTH_TRIE_HEX_LEN = 16; // 48-bit bornMs + 16-bit persisted slot seq (multi-ref leaves eliminate hash collisions)
+const LEGACY_R20_BIRTH_TRIE_HEX_LEN = 18; // R20 `d465e26` backward-compatible 18-hex birth leaf reader
+const DONE_TS_SEALED_FIRST_SUFFIX = '|FIRST';
 const LEGACY_SHARD_COUNT = 16;
 const MAX_TRACKED_TRIE_SCOPES = 512;
 
@@ -73,6 +75,7 @@ type VerifiedProofFact = z.infer<typeof verifiedProofFactSchema>;
 const ambiguousFactSchema = z.object({
   checkedAt: z.string(),
   detail: z.string(),
+  hadPhantomCompletedMarker: z.boolean().optional(),
 });
 
 type AmbiguousFact = z.infer<typeof ambiguousFactSchema>;
@@ -499,21 +502,26 @@ function readLatestReadableFlowFromBirthTrie(
   inputAmountAtomic: string,
 ): SafeCashoutPlan[] | null {
   const slotKey = buildPlanStorageKey(routeKey, inputAmountAtomic);
-  return readHexTrieFirst(
-    storage,
-    `${SLOT_BIRTH_TRIE_KEY_PREFIX}${slotKey}`,
-    BIRTH_TRIE_HEX_LEN,
-    true,
-    (rawLeaf) => {
-      const refs = rawLeaf.split('\n').filter((s) => s.length > 0);
-      // Iterate from TAIL (latest-committed flow at this `(bornMs, seq)` leaf) to HEAD
-      for (let idx = refs.length - 1; idx >= 0; idx -= 1) {
-        const recs = readAllPerFlowRecordsForRefInSlot(storage, routeKey, inputAmountAtomic, refs[idx]!);
-        if (recs.length > 0) return recs;
-      }
-      return null;
-    },
-  );
+  const scopePrefix = `${SLOT_BIRTH_TRIE_KEY_PREFIX}${slotKey}`;
+  const parseBirthLeaf = (rawLeaf: string): SafeCashoutPlan[] | null => {
+    const refs = rawLeaf.split('\n').filter((s) => s.length > 0);
+    // Iterate from TAIL (latest-committed flow at this `(bornMs, seq)` leaf) to HEAD
+    for (let idx = refs.length - 1; idx >= 0; idx -= 1) {
+      const recs = readAllPerFlowRecordsForRefInSlot(storage, routeKey, inputAmountAtomic, refs[idx]!);
+      if (recs.length > 0) return recs;
+    }
+    return null;
+  };
+
+  const cand16 = readHexTrieFirst(storage, scopePrefix, BIRTH_TRIE_HEX_LEN, true, parseBirthLeaf);
+  const cand18 = readHexTrieFirst(storage, scopePrefix, LEGACY_R20_BIRTH_TRIE_HEX_LEN, true, parseBirthLeaf);
+  if (cand16 && cand18) {
+    const ref16 = cand16[0]!.probeReference;
+    const ref18 = cand18[0]!.probeReference;
+    if (ref16 === ref18) return cand16;
+    return shouldFlowTakeActivePointer(storage, cand18[0]!, ref16, cand16[0]!) ? cand18 : cand16;
+  }
+  return cand16 ?? cand18;
 }
 
 function shouldFlowTakeActivePointer(
@@ -531,8 +539,8 @@ function shouldFlowTakeActivePointer(
     if (inBorn.bornMs !== curBorn.bornMs) return inBorn.bornMs > curBorn.bornMs;
     if (inBorn.seq !== curBorn.seq) return inBorn.seq > curBorn.seq;
 
-    // Exact `(bornMs, seq)` tie (e.g. interleaved counter across tabs in the same ms):
-    // resolve by arrival order recorded in the multi-ref `:L:<16-hex>` birth leaf!
+    // Exact `(bornMs, seq)` tie (including leaf read-write interleaving where the second writer overwrote
+    // the first writer's leaf entry so `inIdx` or `curIdx` is `-1` while the winner is `>= 0`!):
     const slotKey = buildPlanStorageKey(incomingPlan.routeKey, incomingPlan.inputAmountAtomic);
     const leafKey = `${SLOT_BIRTH_TRIE_KEY_PREFIX}${slotKey}:L:${encodeBirthToHex16(inBorn)}`;
     try {
@@ -541,7 +549,7 @@ function shouldFlowTakeActivePointer(
         const refs = rawLeaf.split('\n').filter((s) => s.length > 0);
         const inIdx = refs.lastIndexOf(incomingPlan.probeReference);
         const curIdx = refs.lastIndexOf(currentActiveRef);
-        if (inIdx !== -1 && curIdx !== -1 && inIdx !== curIdx) {
+        if (inIdx !== curIdx) {
           return inIdx > curIdx;
         }
       }
@@ -753,6 +761,13 @@ function writeAttestedFact(storage: StorageLike | null, probeReference: string, 
   );
 }
 
+function parseDoneTsRaw(raw: string | null | undefined): { iso: string; sealedBeforeAmb: boolean } | null {
+  if (typeof raw !== 'string' || raw.length === 0) return null;
+  const sealedBeforeAmb = raw.endsWith(DONE_TS_SEALED_FIRST_SUFFIX);
+  const iso = sealedBeforeAmb ? raw.slice(0, -DONE_TS_SEALED_FIRST_SUFFIX.length) : raw;
+  return isValidIsoTimestamp(iso) ? { iso, sealedBeforeAmb } : null;
+}
+
 function readTrieAndShardDoneTimestamp(storage: StorageLike | null, probeReference: string): string | null {
   if (!storage || !probeReference) return null;
   let best = readHexTrieFirst(
@@ -760,17 +775,66 @@ function readTrieAndShardDoneTimestamp(storage: StorageLike | null, probeReferen
     `${FACT_DONE_TS_KEY_PREFIX}${probeReference}`,
     TRIE_HEX_LEN,
     false,
-    (raw) => (isValidIsoTimestamp(raw) ? raw : null),
+    (raw) => parseDoneTsRaw(raw)?.iso ?? null,
   );
   for (let i = 0; i < LEGACY_SHARD_COUNT; i += 1) {
     try {
-      const s = storage.getItem(`${FACT_DONE_TS_KEY_PREFIX}${probeReference}:${i}`);
-      if (s && s.length > 0) best = pickEarliestIso(best, s);
+      const parsed = parseDoneTsRaw(storage.getItem(`${FACT_DONE_TS_KEY_PREFIX}${probeReference}:${i}`));
+      if (parsed) best = pickEarliestIso(best, parsed.iso);
     } catch {
       // Isolate storage read error
     }
   }
   return best;
+}
+
+function hasPreAmbCompletionEvidence(
+  storage: StorageLike | null,
+  probeReference: string,
+  hintSlot?: { routeKey: string; inputAmountAtomic: string },
+): boolean {
+  if (!storage || !probeReference) return false;
+  for (let i = 0; i < LEGACY_SHARD_COUNT; i += 1) {
+    try {
+      if (parseDoneTsRaw(storage.getItem(`${FACT_DONE_TS_KEY_PREFIX}${probeReference}:${i}`))?.sealedBeforeAmb) {
+        return true;
+      }
+    } catch {
+      // Isolate storage read error
+    }
+  }
+  const trieSealed = readHexTrieFirst(
+    storage,
+    `${FACT_DONE_TS_KEY_PREFIX}${probeReference}`,
+    TRIE_HEX_LEN,
+    false,
+    (raw) => (parseDoneTsRaw(raw)?.sealedBeforeAmb ? true : null),
+  );
+  if (trieSealed) return true;
+  if (scanDirectEnumeratedFactsForRef(storage, probeReference).doneSealedBeforeAmb) return true;
+
+  // `takehome_completed_flow_v1:`, `takehome_completed_plan_v1:`, and `takehome_done_plan_v6:` are ONLY written
+  // by completion writers when `readRawAmbiguousFact(storage, ref) === null`, so unless `FIRST_TERMINAL_KEY_PREFIX`
+  // explicitly recorded `'AMBIGUOUS'`, their presence proves completion ran before `ambKey`!
+  let marker: string | null = null;
+  try {
+    marker = storage.getItem(`${FIRST_TERMINAL_KEY_PREFIX}${probeReference}`);
+  } catch {
+    marker = null;
+  }
+  if (marker !== 'AMBIGUOUS') {
+    if (readDirectFlowTombstone(storage, probeReference) !== null) return true;
+    const globalPlan = readSinglePlanItem(storage, buildCompletedPlanKey(probeReference));
+    if (globalPlan && globalPlan.remainderCompletedAt !== null) return true;
+    if (hintSlot) {
+      const doneSlot = readSinglePlanItem(
+        storage,
+        buildDonePlanSlotKey(hintSlot.routeKey, hintSlot.inputAmountAtomic, probeReference),
+      );
+      if (doneSlot && doneSlot.remainderCompletedAt !== null) return true;
+    }
+  }
+  return false;
 }
 
 function writeTrieAndShardDoneTimestamp(
@@ -779,24 +843,45 @@ function writeTrieAndShardDoneTimestamp(
   completedAt: string | null,
 ): void {
   if (!storage || !probeReference || !completedAt) return;
+  if (readRawAmbiguousFact(storage, probeReference) !== null) return;
+
   for (const shard of computeLegacyTimeShards(completedAt)) {
+    if (readRawAmbiguousFact(storage, probeReference) !== null) return;
     const shardKey = `${FACT_DONE_TS_KEY_PREFIX}${probeReference}:${shard}`;
     try {
-      const existing = storage.getItem(shardKey);
-      const chosen = pickEarliestIso(existing, completedAt) ?? completedAt;
-      if (!existing || existing !== chosen) {
-        storage.setItem(shardKey, chosen);
+      const existingParsed = parseDoneTsRaw(storage.getItem(shardKey));
+      const chosenIso = pickEarliestIso(existingParsed?.iso ?? null, completedAt) ?? completedAt;
+      if (!existingParsed || existingParsed.iso !== chosenIso) {
+        storage.setItem(shardKey, chosenIso);
+      }
+      // Seal `|FIRST` on the same key ONLY if `ambKey` is STILL absent after the initial `setItem` returned!
+      if (readRawAmbiguousFact(storage, probeReference) === null) {
+        const afterParsed = parseDoneTsRaw(storage.getItem(shardKey));
+        if (afterParsed && !afterParsed.sealedBeforeAmb) {
+          storage.setItem(shardKey, `${afterParsed.iso}${DONE_TS_SEALED_FIRST_SUFFIX}`);
+        }
       }
     } catch {
       // Ignore storage quota / security errors
     }
   }
-  writeHexTrie(
-    storage,
-    `${FACT_DONE_TS_KEY_PREFIX}${probeReference}`,
-    encodeTimestampToHex12(completedAt),
-    completedAt,
-  );
+
+  if (readRawAmbiguousFact(storage, probeReference) !== null) return;
+  const hex12 = encodeTimestampToHex12(completedAt);
+  if (!hex12) return;
+  const scopePrefix = `${FACT_DONE_TS_KEY_PREFIX}${probeReference}`;
+  writeHexTrie(storage, scopePrefix, hex12, completedAt);
+  if (readRawAmbiguousFact(storage, probeReference) === null) {
+    const leafKey = `${scopePrefix}:L:${hex12}`;
+    try {
+      const leafParsed = parseDoneTsRaw(storage.getItem(leafKey));
+      if (leafParsed && !leafParsed.sealedBeforeAmb) {
+        storage.setItem(leafKey, `${leafParsed.iso}${DONE_TS_SEALED_FIRST_SUFFIX}`);
+      }
+    } catch {
+      // Ignore storage quota / security errors
+    }
+  }
 }
 
 function readRemSigFact(storage: StorageLike | null, probeReference: string): string | null {
@@ -904,6 +989,19 @@ function readWinningAmbiguousFact(
     return amb;
   }
 
+  // Self-contained witness inside `done_ts` proves completion persisted while `ambKey` was still absent,
+  // even when `FIRST_TERMINAL_KEY_PREFIX` hit quota or had not run yet!
+  if (hasPreAmbCompletionEvidence(storage, probeReference, hintSlot)) {
+    return null;
+  }
+
+  // If `amb` recorded that `FIRST_TERMINAL_KEY_PREFIX === 'COMPLETED'` was a pre-existing phantom marker
+  // (0 completion data on disk when `ambKey` was written, and quota blocked clearing the phantom marker),
+  // NEVER let that phantom `'COMPLETED'` marker override `amb`!
+  if (amb.hadPhantomCompletedMarker) {
+    return amb;
+  }
+
   try {
     if (storage.getItem(`${FIRST_TERMINAL_KEY_PREFIX}${probeReference}`) === 'COMPLETED') {
       return null;
@@ -915,11 +1013,11 @@ function readWinningAmbiguousFact(
 }
 
 /**
- * Commits `AMBIGUOUS` unless durable completion data ALREADY landed on disk before `ambKey`.
- * - Clears any legacy phantom `'COMPLETED'` marker (where `hasRawCompletionOnDisk` is false at entry)
- *   to `'AMBIGUOUS_PENDING'` BEFORE calling `setItem(ambKey)` so an old phantom marker can NEVER flip
- *   a post-hook completion shard into winning over an earlier `AMBIGUOUS`!
- * - Zero reliance on `Storage.key()` enumeration order!
+ * Commits `AMBIGUOUS` unless durable completion data ALREADY landed on disk before `ambKey`:
+ * - Re-checks `hasRawCompletionOnDisk` immediately before `setItem(ambKey)` (zero `getItem` gap!).
+ * - If quota blocks clearing a legacy phantom `'COMPLETED'` marker, records `hadPhantomCompletedMarker: true`
+ *   inside `ambKey` itself so a later post-hook completion shard can NEVER piggyback on the phantom marker!
+ * - Honors `hasDoneTsSealedBeforeAmb` even when `FIRST_TERMINAL_KEY_PREFIX` hit quota!
  */
 function tryCommitAmbiguousFact(
   storage: StorageLike,
@@ -928,6 +1026,13 @@ function tryCommitAmbiguousFact(
   hintSlot: { routeKey: string; inputAmountAtomic: string },
 ): boolean {
   const markerKey = `${FIRST_TERMINAL_KEY_PREFIX}${probeReference}`;
+  let initialMarker: string | null = null;
+  try {
+    initialMarker = storage.getItem(markerKey);
+  } catch {
+    initialMarker = null;
+  }
+
   if (hasRawCompletionOnDisk(storage, probeReference, hintSlot, true)) {
     try {
       if (!readRawAmbiguousFact(storage, probeReference) && !storage.getItem(markerKey)) {
@@ -939,17 +1044,36 @@ function tryCommitAmbiguousFact(
     return false;
   }
 
-  // `hasRawCompletionOnDisk` is FALSE right now -> any existing `'COMPLETED'` marker on disk is 100% phantom!
-  try {
-    if (storage.getItem(markerKey) === 'COMPLETED') {
+  // `hasRawCompletionOnDisk` is FALSE right now -> any existing `'COMPLETED'` marker is 100% phantom!
+  let markerStillPhantom = false;
+  if (initialMarker === 'COMPLETED') {
+    try {
       storage.setItem(markerKey, 'AMBIGUOUS_PENDING');
+    } catch {
+      // Quota rejected overwriting phantom marker — will tag `hadPhantomCompletedMarker: true` inside `ambKey`!
     }
-  } catch {
-    // Ignore quota errors on terminal marker
+    try {
+      markerStillPhantom = storage.getItem(markerKey) === 'COMPLETED';
+    } catch {
+      markerStillPhantom = true;
+    }
+    // Re-check immediately so any completion injected during marker inspection/write is honored before `ambKey`!
+    if (hasRawCompletionOnDisk(storage, probeReference, hintSlot, true)) {
+      try {
+        storage.setItem(markerKey, 'COMPLETED');
+      } catch {
+        // Ignore quota errors on terminal marker
+      }
+      return false;
+    }
   }
 
+  const toWriteFact: AmbiguousFact = markerStillPhantom
+    ? { ...fact, hadPhantomCompletedMarker: true }
+    : fact;
+
   try {
-    storage.setItem(`${FACT_AMBIGUOUS_KEY_PREFIX}${probeReference}`, JSON.stringify(fact));
+    storage.setItem(`${FACT_AMBIGUOUS_KEY_PREFIX}${probeReference}`, JSON.stringify(toWriteFact));
   } catch {
     // Ignore storage quota / security errors
   }
@@ -968,14 +1092,23 @@ function tryCommitAmbiguousFact(
     return true;
   }
 
-  // Both completion data and amb response exist after `setItem(ambKey)` returned:
-  // ONLY honor `'COMPLETED'` if a completion writer sealed `markerKey = 'COMPLETED'` while `ambKey` was still absent!
-  try {
-    if (storage.getItem(markerKey) === 'COMPLETED') {
-      return false;
+  if (hasPreAmbCompletionEvidence(storage, probeReference, hintSlot)) {
+    try {
+      storage.setItem(markerKey, 'COMPLETED');
+    } catch {
+      // Ignore quota errors on terminal marker
     }
-  } catch {
-    // Fall through to fail-closed AMBIGUOUS
+    return false;
+  }
+
+  if (!markerStillPhantom) {
+    try {
+      if (storage.getItem(markerKey) === 'COMPLETED') {
+        return false;
+      }
+    } catch {
+      // Fall through to fail-closed AMBIGUOUS
+    }
   }
 
   if (ambDurable) {
@@ -1028,12 +1161,22 @@ function finalizeCompletionTerminalOrder(
   }
 
   if (doneDurable) {
-    try {
-      if (storage.getItem(markerKey) === 'COMPLETED') {
-        return null;
+    if (hasPreAmbCompletionEvidence(storage, probeReference, hintSlot)) {
+      try {
+        storage.setItem(markerKey, 'COMPLETED');
+      } catch {
+        // Ignore quota errors on terminal marker
       }
-    } catch {
-      return ambNow;
+      return null;
+    }
+    if (!ambNow.hadPhantomCompletedMarker) {
+      try {
+        if (storage.getItem(markerKey) === 'COMPLETED') {
+          return null;
+        }
+      } catch {
+        return ambNow;
+      }
     }
   }
 
@@ -1384,14 +1527,15 @@ function collectSlotItemKeysForFullScan(storage: StorageLike): Set<string> {
 function scanDirectEnumeratedFactsForRef(
   storage: StorageLike,
   probeReference: string,
-): { proof: VerifiedProofFact | null; attestedAt: string | null; doneAt: string | null } {
+): { proof: VerifiedProofFact | null; attestedAt: string | null; doneAt: string | null; doneSealedBeforeAmb: boolean } {
   let proof: VerifiedProofFact | null = null;
   let attestedAt: string | null = null;
   let doneAt: string | null = null;
+  let doneSealedBeforeAmb = false;
 
   try {
     if (typeof storage.length !== 'number' || typeof storage.key !== 'function') {
-      return { proof, attestedAt, doneAt };
+      return { proof, attestedAt, doneAt, doneSealedBeforeAmb };
     }
     const donePrefix = `${FACT_DONE_TS_KEY_PREFIX}${probeReference}:`;
     const attPrefix = `${FACT_ATTESTED_KEY_PREFIX}${probeReference}:`;
@@ -1408,9 +1552,10 @@ function scanDirectEnumeratedFactsForRef(
         }
       }
       if (k.startsWith(donePrefix)) {
-        const raw = storage.getItem(k);
-        if (isValidIsoTimestamp(raw)) {
-          doneAt = pickEarliestIso(doneAt, raw);
+        const parsedDone = parseDoneTsRaw(storage.getItem(k));
+        if (parsedDone) {
+          doneAt = pickEarliestIso(doneAt, parsedDone.iso);
+          if (parsedDone.sealedBeforeAmb) doneSealedBeforeAmb = true;
         }
       } else if (k.startsWith(attPrefix)) {
         const raw = storage.getItem(k);
@@ -1425,7 +1570,7 @@ function scanDirectEnumeratedFactsForRef(
     // Isolate storage enumeration errors
   }
 
-  return { proof, attestedAt, doneAt };
+  return { proof, attestedAt, doneAt, doneSealedBeforeAmb };
 }
 
 function discoverMissingPointerRefsInSlot(storage: StorageLike, slotKey: string): string[] {
@@ -1793,9 +1938,9 @@ export function loadCompletedFlowsFromStorage(storage: StorageLike | null): Comp
           const sepIdx = rest.indexOf(':');
           const probeRef = sepIdx > 0 ? rest.slice(0, sepIdx) : rest;
           if (probeRef && !readWinningAmbiguousFact(storage, probeRef)) {
-            const rawTs = storage.getItem(k);
-            if (isValidIsoTimestamp(rawTs)) {
-              const earliest = pickEarliestIso(tombstones[probeRef] ?? null, rawTs);
+            const parsedDone = parseDoneTsRaw(storage.getItem(k));
+            if (parsedDone) {
+              const earliest = pickEarliestIso(tombstones[probeRef] ?? null, parsedDone.iso);
               if (earliest) tombstones[probeRef] = earliest;
             }
           }
@@ -1917,6 +2062,9 @@ function persistIndependentCompletion(
   }
 
   let flowKeyDurable = false;
+  if (readRawAmbiguousFact(storage, ref) !== null) {
+    return false;
+  }
   try {
     const existingTs = storage.getItem(flowKey);
     const targetTs = pickEarliestIso(existingTs, plan.remainderCompletedAt) ?? plan.remainderCompletedAt;

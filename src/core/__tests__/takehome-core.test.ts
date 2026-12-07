@@ -2896,5 +2896,172 @@ describe('TakeHome R4 regression suite — plan storage, quote matching, shared 
     expect(cMod2.loadPlanForSlot(counterInterleaveStorage, swapRoute.routeKey, '3000000000')?.probeReference).toBe(
       collideRefB,
     );
+
+    // 6a. R21 High #1a: Completion timestamp `11:08` lands BEFORE `ambKey` via another isolated module whose quota
+    // ONLY allows completion time (`done_ts` OR `completed_flow_v1`) and blocks `takehome_first_terminal_v1:`,
+    // under BOTH forward AND reverse `Storage.key()` enumeration -> MUST preserve `11:08` completion (never lock AMBIGUOUS)!
+    for (const reverseKeys of [false, true]) {
+      for (const allowedDonePrefix of ['takehome_fact_done_ts_v1:', 'takehome_completed_flow_v1:'] as const) {
+        const preDoneRef = `PreDone${reverseKeys ? 'Rev' : 'Fwd'}${allowedDonePrefix.includes('fact') ? 'Fact' : 'Flow'}11111111111111111111`;
+        const preDoneRaw: Record<string, string> = {};
+        vi.resetModules();
+        const doneOnlyMod = await import('../plan-storage');
+        const doneTimeOnlyStorage: StorageLike = {
+          getItem: (k) => (k in preDoneRaw ? preDoneRaw[k]! : null),
+          setItem: (k, v) => {
+            if (!k.startsWith(allowedDonePrefix)) {
+              throw new Error('QuotaExceededError');
+            }
+            preDoneRaw[k] = v;
+          },
+          get length() {
+            return Object.keys(preDoneRaw).length;
+          },
+          key: (i) => (reverseKeys ? Object.keys(preDoneRaw).reverse()[i] : Object.keys(preDoneRaw)[i]) ?? null,
+        };
+        let preHookFired = false;
+        const preAmbStorage: StorageLike = {
+          getItem: (k) => (k in preDoneRaw ? preDoneRaw[k]! : null),
+          setItem: (k, v) => {
+            if (!preHookFired && k === `takehome_fact_ambiguous_v1:${preDoneRef}`) {
+              preHookFired = true;
+              // Completion lands BEFORE `preDoneRaw[ambKey] = v`, with `COMPLETED` terminal marker blocked by quota!
+              doneOnlyMod.savePlanToStorage(doneTimeOnlyStorage, { ...doneA, probeReference: preDoneRef });
+            }
+            preDoneRaw[k] = v;
+          },
+          get length() {
+            return Object.keys(preDoneRaw).length;
+          },
+          key: (i) => (reverseKeys ? Object.keys(preDoneRaw).reverse()[i] : Object.keys(preDoneRaw)[i]) ?? null,
+        };
+        const preRes = savePlanToStorage(preAmbStorage, { ...ambA, probeReference: preDoneRef });
+        expect(preRes.remainderCompletedAt).toBe('2026-12-07T11:08:00.000Z');
+        expect(getCompletedFlowTimestamp(preAmbStorage, preDoneRef)).toBe('2026-12-07T11:08:00.000Z');
+      }
+    }
+
+    // 6b. R21 High #1b: Pre-existing phantom `takehome_first_terminal_v1:<ref> = 'COMPLETED'` (with 0 completion data),
+    // AND quota REJECTS modifying `takehome_first_terminal_v1:` to `'AMBIGUOUS_PENDING'`, while `ambKey` persists FIRST
+    // and a completion shard lands afterwards -> MUST stay `AMBIGUOUS` (phantom marker neutralized inside `ambKey`)!
+    const lockedPhantomRef = 'LockedPhantomRef111111111111111111111111111';
+    const lockedPhantomRaw: Record<string, string> = {
+      [`takehome_first_terminal_v1:${lockedPhantomRef}`]: 'COMPLETED',
+    };
+    const lockedPhantomStorage: StorageLike = {
+      getItem: (k) => (k in lockedPhantomRaw ? lockedPhantomRaw[k]! : null),
+      setItem: (k, v) => {
+        if (k.startsWith('takehome_first_terminal_v1:')) {
+          throw new Error('QuotaExceededError');
+        }
+        lockedPhantomRaw[k] = v;
+      },
+      get length() {
+        return Object.keys(lockedPhantomRaw).length;
+      },
+      key: (i) => Object.keys(lockedPhantomRaw)[i] ?? null,
+    };
+    savePlanToStorage(lockedPhantomStorage, { ...ambA, probeReference: lockedPhantomRef });
+    // Now a completion shard lands AFTER `ambKey` while old phantom `'COMPLETED'` is still on disk
+    lockedPhantomRaw[`takehome_fact_done_ts_v1:${lockedPhantomRef}:8`] = '2026-12-07T11:08:00.000Z';
+    expect(getCompletedFlowTimestamp(lockedPhantomStorage, lockedPhantomRef)).toBeNull();
+    expect(
+      loadPlanForReference(
+        lockedPhantomStorage,
+        swapRoute.routeKey,
+        '3000000000',
+        lockedPhantomRef,
+        undefined,
+        { ...baseA, probeReference: lockedPhantomRef },
+      )?.probeStatus,
+    ).toBe('AMBIGUOUS');
+
+    // 6c. R21 Medium #2: Same-ms leaf read-write interleaving where BOTH isolated modules read empty leaf `:L:<16-hex>`
+    // (as well as `seq: 1` and identical 8-bit FNV-1a hash) so B's leaf write overwrites A's leaf entry ->
+    // B (`collideRefB`, which starts with `'1'` < `'9'`) MUST still win `activeRefKey` and `loadPlanForSlot`!
+    const leafInterleaveRaw: Record<string, string> = {};
+    vi.resetModules();
+    const leafMod1 = await import('../plan-storage');
+    vi.resetModules();
+    const leafMod2 = await import('../plan-storage');
+    let forceEmptyLeafAndCounterRead = false;
+    const leafInterleaveStorage: StorageLike = {
+      getItem: (k) => {
+        if (
+          forceEmptyLeafAndCounterRead &&
+          (k.startsWith('takehome_slot_seq_v1:') || k.startsWith(`takehome_slot_birth_v1:${slotKey}:L:`))
+        ) {
+          return null;
+        }
+        return k in leafInterleaveRaw ? leafInterleaveRaw[k]! : null;
+      },
+      setItem: (k, v) => {
+        leafInterleaveRaw[k] = v;
+      },
+      get length() {
+        return Object.keys(leafInterleaveRaw).length;
+      },
+      key: (i) => Object.keys(leafInterleaveRaw)[i] ?? null,
+    };
+    leafMod1.savePlanToStorage(leafInterleaveStorage, {
+      ...baseA,
+      probeReference: collideRefA,
+      updatedAt: '2026-12-07T11:20:00.000Z',
+    });
+    // Force B to read empty counter (`seq: 1`) AND empty `:L:<16-hex>` leaf during its birth write, while `activeRefKey` still points to `collideRefA`!
+    let leafReadsByB = 0;
+    const bInterleavedView: StorageLike = {
+      getItem: (k) => {
+        if (k.startsWith('takehome_slot_seq_v1:')) return null;
+        if (k === `takehome_active_ref_v1:${slotKey}` && leafReadsByB === 0) {
+          // On B's initial `previousActiveRef` read, pretend A hasn't written `activeRefKey` yet (`maxObservedSlotSeq = 0` -> `seq: 1`),
+          // while by B's final pointer comparison `activeRefKey` IS `collideRefA`!
+          return null;
+        }
+        if (k.startsWith(`takehome_slot_birth_v1:${slotKey}:L:`)) {
+          leafReadsByB += 1;
+          if (leafReadsByB === 1) return null; // First read inside `writeSlotBirthTrieRef` sees empty leaf!
+        }
+        return k in leafInterleaveRaw ? leafInterleaveRaw[k]! : null;
+      },
+      setItem: (k, v) => {
+        leafInterleaveRaw[k] = v;
+      },
+      get length() {
+        return Object.keys(leafInterleaveRaw).length;
+      },
+      key: (i) => Object.keys(leafInterleaveRaw)[i] ?? null,
+    };
+    forceEmptyLeafAndCounterRead = false;
+    leafMod2.savePlanToStorage(bInterleavedView, {
+      ...flowB,
+      probeReference: collideRefB,
+      updatedAt: '2026-12-07T11:20:00.000Z',
+    });
+    expect(leafInterleaveRaw[`takehome_active_ref_v1:${slotKey}`]).toBe(collideRefB);
+    expect(leafMod2.loadPlanForSlot(leafInterleaveStorage, swapRoute.routeKey, '3000000000')?.probeReference).toBe(
+      collideRefB,
+    );
+
+    // 6d. R21 Medium #3: Upgrade from R20 (`d465e26`) 18-hex birth trie leaf when B's `activeRefKey` write failed quota
+    // (so `activeRefKey` still points to older Flow A) -> MUST read 18-hex birth trie and return Flow B!
+    const hex18B = `${bornBMs.toString(16).padStart(12, '0')}0002${fnv8(flowB.probeReference).toString(16).padStart(2, '0')}`;
+    const r20CompatRaw: Record<string, string> = {
+      [`takehome_draft_v6:${slotKey}::${baseA.probeReference}`]: JSON.stringify(baseA),
+      [`takehome_draft_v6:${slotKey}::${flowB.probeReference}`]: JSON.stringify(flowB),
+      [`takehome_flow_born_v1:${baseA.probeReference}`]: JSON.stringify({ bornMs: bornAMs, seq: 1 }),
+      [`takehome_flow_born_v1:${flowB.probeReference}`]: JSON.stringify({ bornMs: bornBMs, seq: 2 }),
+      [`takehome_active_ref_v1:${slotKey}`]: baseA.probeReference,
+      [`takehome_slot_birth_v1:${slotKey}:L:${hex18B}`]: flowB.probeReference,
+    };
+    for (let d = 1; d < 18; d += 1) {
+      r20CompatRaw[`takehome_slot_birth_v1:${slotKey}:B:${hex18B.slice(0, d)}`] = '1';
+    }
+    vi.resetModules();
+    const r20UpgradeMod = await import('../plan-storage');
+    const r20CompatStorage = createMemoryStorage(r20CompatRaw);
+    expect(r20UpgradeMod.loadPlanForSlot(r20CompatStorage, swapRoute.routeKey, '3000000000')?.probeReference).toBe(
+      flowB.probeReference,
+    );
   });
 });
