@@ -3063,5 +3063,146 @@ describe('TakeHome R4 regression suite — plan storage, quote matching, shared 
     expect(r20UpgradeMod.loadPlanForSlot(r20CompatStorage, swapRoute.routeKey, '3000000000')?.probeReference).toBe(
       flowB.probeReference,
     );
+
+    // 7a. R22 High #1: Byte-length-capped quota (`v.length <= 24`, rejecting ANY +1 byte suffix like `|FIRST`!)
+    // + `takehome_first_terminal_v1:` blocked by quota. `11:08` lands BEFORE `ambKey` via isolated module ->
+    // MUST preserve `'2026-12-07T11:08:00.000Z'` under BOTH forward and reverse `Storage.key()` enumeration!
+    for (const reverseKeys of [false, true]) {
+      for (const allowedDonePrefix of ['takehome_fact_done_ts_v1:', 'takehome_completed_flow_v1:'] as const) {
+        const byteCapRef = `ByteCap${reverseKeys ? 'Rev' : 'Fwd'}${allowedDonePrefix.includes('fact') ? 'Fact' : 'Flow'}111111111111111111`;
+        const byteCapRaw: Record<string, string> = {};
+        vi.resetModules();
+        const byteCapDoneMod = await import('../plan-storage');
+        const strict24ByteDoneStorage: StorageLike = {
+          getItem: (k) => (k in byteCapRaw ? byteCapRaw[k]! : null),
+          setItem: (k, v) => {
+            // Strictly reject anything other than `allowedDonePrefix` OR any value > 24 chars!
+            if (!k.startsWith(allowedDonePrefix) || v.length > 24) {
+              throw new Error('QuotaExceededError');
+            }
+            byteCapRaw[k] = v;
+          },
+          get length() {
+            return Object.keys(byteCapRaw).length;
+          },
+          key: (i) => (reverseKeys ? Object.keys(byteCapRaw).reverse()[i] : Object.keys(byteCapRaw)[i]) ?? null,
+        };
+        let firedPreAmb = false;
+        const preAmbByteCapStorage: StorageLike = {
+          getItem: (k) => (k in byteCapRaw ? byteCapRaw[k]! : null),
+          setItem: (k, v) => {
+            if (k.startsWith('takehome_first_terminal_v1:')) {
+              throw new Error('QuotaExceededError');
+            }
+            if (!firedPreAmb && k === `takehome_fact_ambiguous_v1:${byteCapRef}`) {
+              firedPreAmb = true;
+              byteCapDoneMod.savePlanToStorage(strict24ByteDoneStorage, { ...doneA, probeReference: byteCapRef });
+            }
+            byteCapRaw[k] = v;
+          },
+          get length() {
+            return Object.keys(byteCapRaw).length;
+          },
+          key: (i) => (reverseKeys ? Object.keys(byteCapRaw).reverse()[i] : Object.keys(byteCapRaw)[i]) ?? null,
+        };
+        const byteCapRes = savePlanToStorage(preAmbByteCapStorage, { ...ambA, probeReference: byteCapRef });
+        expect(byteCapRes.remainderCompletedAt).toBe('2026-12-07T11:08:00.000Z');
+        expect(getCompletedFlowTimestamp(preAmbByteCapStorage, byteCapRef)).toBe('2026-12-07T11:08:00.000Z');
+      }
+    }
+
+    // 7b. R22 High #2: `ambKey` lands FIRST right before an already-prechecked completion writer persists
+    // `takehome_completed_flow_v1:`, `takehome_completed_plan_v1:`, OR `takehome_done_plan_v6:` while
+    // `takehome_first_terminal_v1:` is blocked by quota (tested both WITH and WITHOUT pre-existing phantom `COMPLETED`) ->
+    // ALL 6 combinations MUST stay `AMBIGUOUS` (never flip to `'11:08'`)!
+    for (const withPhantom of [false, true]) {
+      for (const allowedCredPrefix of [
+        'takehome_completed_flow_v1:',
+        'takehome_completed_plan_v1:',
+        'takehome_done_plan_v6:',
+      ] as const) {
+        const lateCredRef = `LateCred${withPhantom ? 'Ph' : 'No'}${allowedCredPrefix.slice(9, 19)}1111111111111111`;
+        const lateCredRaw: Record<string, string> = withPhantom
+          ? { [`takehome_first_terminal_v1:${lateCredRef}`]: 'COMPLETED' }
+          : {};
+        let ambInjectedBeforeCred = false;
+        const lateCredStorage: StorageLike = {
+          getItem: (k) => (k in lateCredRaw ? lateCredRaw[k]! : null),
+          setItem: (k, v) => {
+            if (!k.startsWith(allowedCredPrefix)) {
+              throw new Error('QuotaExceededError');
+            }
+            if (!ambInjectedBeforeCred) {
+              ambInjectedBeforeCred = true;
+              // `ambKey` lands on disk FIRST before the credential write commits!
+              lateCredRaw[`takehome_fact_ambiguous_v1:${lateCredRef}`] = JSON.stringify({
+                checkedAt: '2026-12-07T11:05:00.000Z',
+                detail: 'AMBIGUOUS landed before completion credential',
+                ...(withPhantom ? { hadPhantomCompletedMarker: true } : {}),
+              });
+            }
+            lateCredRaw[k] = v;
+          },
+          get length() {
+            return Object.keys(lateCredRaw).length;
+          },
+          key: (i) => Object.keys(lateCredRaw)[i] ?? null,
+        };
+        const lateRes = savePlanToStorage(lateCredStorage, { ...doneA, probeReference: lateCredRef });
+        expect(lateRes.probeStatus).toBe('AMBIGUOUS');
+        expect(lateRes.remainderCompletedAt).toBeNull();
+        expect(getCompletedFlowTimestamp(lateCredStorage, lateCredRef)).toBeNull();
+        expect(
+          loadPlanForReference(
+            lateCredStorage,
+            swapRoute.routeKey,
+            '3000000000',
+            lateCredRef,
+            undefined,
+            { ...baseA, probeReference: lateCredRef },
+          )?.probeStatus,
+        ).toBe('AMBIGUOUS');
+      }
+    }
+
+    // 7c. R22 Medium #3: Upgrade from R20 (`d465e26`) with TWO same-millisecond, same-`seq: 1` 18-hex leaves
+    // where B's 8-bit FNV-1a hash > A's 8-bit FNV-1a hash while `refB < refA` lexicographically AND B's
+    // `activeRefKey` write failed quota -> MUST honor R20's 18-hex hash tie-breaker and load Flow B!
+    const tieR20RefA = '9tieR20A111111111111111111111111111111111111';
+    const hashA = fnv8(tieR20RefA);
+    let tieR20RefB = '';
+    for (let n = 100; n < 9999; n += 1) {
+      const cand = `1tieR20B11111111111111111111111111111111${String(n).padStart(4, '0')}`;
+      if (fnv8(cand) > hashA) {
+        tieR20RefB = cand;
+        break;
+      }
+    }
+    expect(tieR20RefB.length).toBeGreaterThan(0);
+    expect(tieR20RefB < tieR20RefA).toBe(true);
+    const sameTieMs = Date.parse('2026-12-07T11:20:00.000Z');
+    const hex16Tie = `${sameTieMs.toString(16).padStart(12, '0')}0001`;
+    const hex18TieA = `${hex16Tie}${hashA.toString(16).padStart(2, '0')}`;
+    const hex18TieB = `${hex16Tie}${fnv8(tieR20RefB).toString(16).padStart(2, '0')}`;
+    const r20TieRaw: Record<string, string> = {
+      [`takehome_draft_v6:${slotKey}::${tieR20RefA}`]: JSON.stringify({ ...baseA, probeReference: tieR20RefA }),
+      [`takehome_draft_v6:${slotKey}::${tieR20RefB}`]: JSON.stringify({ ...flowB, probeReference: tieR20RefB }),
+      [`takehome_flow_born_v1:${tieR20RefA}`]: JSON.stringify({ bornMs: sameTieMs, seq: 1 }),
+      [`takehome_flow_born_v1:${tieR20RefB}`]: JSON.stringify({ bornMs: sameTieMs, seq: 1 }),
+      [`takehome_active_ref_v1:${slotKey}`]: tieR20RefA,
+      [`takehome_slot_birth_v1:${slotKey}:L:${hex18TieA}`]: tieR20RefA,
+      [`takehome_slot_birth_v1:${slotKey}:L:${hex18TieB}`]: tieR20RefB,
+    };
+    for (const h18 of [hex18TieA, hex18TieB]) {
+      for (let d = 1; d < 18; d += 1) {
+        r20TieRaw[`takehome_slot_birth_v1:${slotKey}:B:${h18.slice(0, d)}`] = '1';
+      }
+    }
+    vi.resetModules();
+    const r20TieMod = await import('../plan-storage');
+    const r20TieStorage = createMemoryStorage(r20TieRaw);
+    expect(r20TieMod.loadPlanForSlot(r20TieStorage, swapRoute.routeKey, '3000000000')?.probeReference).toBe(
+      tieR20RefB,
+    );
   });
 });
