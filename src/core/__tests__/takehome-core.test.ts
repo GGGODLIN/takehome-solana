@@ -1048,5 +1048,58 @@ describe('TakeHome R4 regression suite — plan storage, quote matching, shared 
     });
     expect(loadPlansMapFromStorage(singleV3Storage)[buildPlanStorageKey(swapRoute.routeKey, '300000000')]).toBeUndefined();
     expect(loadLegacySwapPlanForRoute(singleV3Storage, swapRoute.routeKey)?.probeReference).toBe(PROBE_REF);
+
+    // R9 #1: Explicitly starting a NEW real plan (distinct planId & probeReference) after completing
+    // an older walkthrough plan on the same route & amount MUST replace the completed walkthrough!
+    const completedSim = markRemainderCompleted(
+      attestExchangeCreditReceived(
+        applyOnChainProbeResult(
+          {
+            ...createSafeCashoutPlan({
+              planId: 'plan-sim-old',
+              mode: 'simulated_walkthrough',
+              route: swapRoute,
+              inputAmount: 3,
+              swapAmountConfirmedByUser: true,
+              totalSellAmount: 300,
+              depositAddress: DEPOSIT_ADDR,
+              probeReference: PROBE_REF,
+              remainderReference: REM_REF,
+              nowIso: '2026-12-07T03:00:00.000Z',
+            }),
+            swapCompleted: true,
+          },
+          {
+            status: 'ONCHAIN_VERIFIED_AWAITING_CREDIT',
+            signature: 'SimSig111111111111111111111111111111111111111111111111111111111111111111111111111111111',
+            slot: 310_000_002,
+            detail: 'sim',
+            checkedAt: '2026-12-07T03:00:01.000Z',
+          },
+        ),
+        '2026-12-07T03:00:02.000Z',
+      ),
+      'SimRem',
+      '2026-12-07T03:00:03.000Z',
+    );
+    const freshRealPlan = createSafeCashoutPlan({
+      planId: 'plan-real-new',
+      mode: 'real',
+      route: swapRoute,
+      inputAmount: 3,
+      swapAmountConfirmedByUser: true,
+      totalSellAmount: 300,
+      depositAddress: DEPOSIT_ADDR,
+      probeReference: '6NcdQ5WtnrPoMLbP4kvpLYa4YARKHjNcwP8n8w6hM1xV',
+      remainderReference: '8qbHbw2BbbTHBW1sbeqakYXVKRQM8Ne7pLK7m6CVfeR',
+      nowIso: '2026-12-07T03:01:00.000Z',
+    });
+    expect(selectPreferredPlan(freshRealPlan, completedSim)?.planId).toBe('plan-real-new');
+    const simThenRealStorage = createMemoryStorage();
+    savePlanToStorage(simThenRealStorage, completedSim);
+    savePlanToStorage(simThenRealStorage, freshRealPlan);
+    expect(
+      loadPlansMapFromStorage(simThenRealStorage)[buildPlanStorageKey(swapRoute.routeKey, '3000000000')]?.planId,
+    ).toBe('plan-real-new');
   });
 });

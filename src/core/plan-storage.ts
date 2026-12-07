@@ -108,10 +108,12 @@ export function doesPlanMatchQuote(
 }
 
 /**
- * Chooses the safer, fresher candidate between two versions of the same `(routeKey, inputAmountAtomic)` plan.
- * - Completed plans (`remainderCompletedAt !== null`) NEVER regress to unlocked (prevents double payment
- *   across multi-tab v3/v4 races or `localStorage.setItem` `QuotaExceededError` failures).
- * - Otherwise prefers the newer `updatedAt` (with `preferred` winning ties).
+ * Chooses the safer, fresher candidate between two versions of a `(routeKey, inputAmountAtomic)` plan:
+ * - For the SAME payment flow (`planId` or `probeReference` match), a completed plan
+ *   (`remainderCompletedAt !== null`) NEVER regresses to unlocked (prevents double payment across
+ *   multi-tab v3/v4 races or `localStorage.setItem` `QuotaExceededError` failures).
+ * - For DIFFERENT explicitly started payment flows (e.g., user completes Judge Walkthrough then
+ *   starts a brand-new Real Solana Pay plan), the newer `updatedAt` wins (with `preferred` breaking ties).
  */
 export function selectPreferredPlan(
   preferred: SafeCashoutPlan | null,
@@ -119,10 +121,16 @@ export function selectPreferredPlan(
 ): SafeCashoutPlan | null {
   if (!preferred) return fallback;
   if (!fallback) return preferred;
-  const prefCompleted = preferred.remainderCompletedAt !== null;
-  const fallCompleted = fallback.remainderCompletedAt !== null;
-  if (prefCompleted && !fallCompleted) return preferred;
-  if (fallCompleted && !prefCompleted) return fallback;
+
+  const isSameFlow =
+    preferred.planId === fallback.planId || preferred.probeReference === fallback.probeReference;
+
+  if (isSameFlow) {
+    const prefCompleted = preferred.remainderCompletedAt !== null;
+    const fallCompleted = fallback.remainderCompletedAt !== null;
+    if (prefCompleted && !fallCompleted) return preferred;
+    if (fallCompleted && !prefCompleted) return fallback;
+  }
 
   const prefMs = Date.parse(preferred.updatedAt);
   const fallMs = Date.parse(fallback.updatedAt);

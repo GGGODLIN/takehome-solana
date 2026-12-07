@@ -78,6 +78,13 @@ function computeEstimatedSellAtomic(route: RouteEvaluation, inputAmount: number)
   return ((reqInAtomic * qOutAtomic) / qInAtomic).toString();
 }
 
+let planSeq = 0;
+
+function generateFreshPlanId(): string {
+  planSeq += 1;
+  return `plan-${Date.now()}-${planSeq}`;
+}
+
 function generateFreshRef(): string {
   return Keypair.generate().publicKey.toBase58();
 }
@@ -198,7 +205,7 @@ export function SafeCashoutStepper({
     }
 
     const fresh = createSafeCashoutPlan({
-      planId: `plan-${Date.now()}`,
+      planId: generateFreshPlanId(),
       mode: 'simulated_walkthrough',
       route,
       inputAmount,
@@ -381,7 +388,7 @@ export function SafeCashoutStepper({
     cancelPendingVerify();
     const nextAddr = nextMode === 'simulated_walkthrough' ? DEMO_WALKTHROUGH_WALLET : '';
     const fresh = createSafeCashoutPlan({
-      planId: `plan-${Date.now()}`,
+      planId: generateFreshPlanId(),
       mode: nextMode,
       route,
       inputAmount,
@@ -425,7 +432,7 @@ export function SafeCashoutStepper({
     cancelPendingVerify();
     const exactReceivedStr = formatAtomicToDecimal(parsedAtomic, planSellMeta.decimals);
     const rebuilt = createSafeCashoutPlan({
-      planId: `plan-${Date.now()}`,
+      planId: generateFreshPlanId(),
       mode: 'real',
       route,
       inputAmount,
