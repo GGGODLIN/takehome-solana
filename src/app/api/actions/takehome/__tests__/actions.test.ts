@@ -51,6 +51,20 @@ describe('Solana Actions v2.4.2 routes — schema & PII protection', () => {
     );
     expect(hexGet.status).toBe(400);
 
+    const dupGet = await actionsGet(
+      new Request('https://takehome.example/api/actions/takehome?fiat=EUR&asset=USDC&amount=500&amount=600', {
+        method: 'GET',
+      }),
+    );
+    expect(dupGet.status).toBe(400);
+
+    const dupPost = await actionsPost(
+      new Request('https://takehome.example/api/actions/takehome?fiat=EUR&asset=USDC&amount=500&amount=600', {
+        method: 'POST',
+      }),
+    );
+    expect(dupPost.status).toBe(400);
+
     const okReq = new Request(
       'https://takehome.example/api/actions/takehome?fiat=EUR&asset=USDC&amount=500',
       { method: 'POST' },

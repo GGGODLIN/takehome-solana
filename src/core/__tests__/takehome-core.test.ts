@@ -576,12 +576,11 @@ describe('TakeHome pure core — Exact Atomic Splitting, State Machine & Solana 
     });
     expect(undefErr.status).toBe('MISMATCH');
 
-    // Multiple token accounts for same owner MUST NOT be summed
+    // Multiple token accounts for same owner MUST NOT be summed (keep valid instruction so balance guard is exercised!)
     const multiAccount = verifyProbeTransactions({
       candidates: [
         {
           ...validTx,
-          parsedTransfers: undefined,
           accountKeys: [DEPOSIT_ADDR_2, DEST_ATA, PROBE_REF, 'OtherATA1111111111111111111111111111111111'],
           preTokenBalances: [
             { accountIndex: 1, mint: CASHOUT_ASSETS.USDC.mint, owner: DEPOSIT_ADDR, uiTokenAmount: { amount: '0', decimals: 6 } },
@@ -599,6 +598,7 @@ describe('TakeHome pure core — Exact Atomic Splitting, State Machine & Solana 
       expectedAtomic,
     });
     expect(multiAccount.status).toBe('MISMATCH');
+    expect(multiAccount.detail).toContain('multiple');
 
     // Missing parsed transfer instructions MUST fail closed (never fall back to balance-only!)
     const noInstr = verifyProbeTransactions({

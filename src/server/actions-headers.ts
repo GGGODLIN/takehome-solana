@@ -53,13 +53,15 @@ export const strictQuoteInputSchema = z
 const ALLOWED_ACTION_QUERY_KEYS = new Set(['fiat', 'asset', 'amount']);
 
 /**
- * Rejects any unexpected query parameters (prevents PII or arbitrary parameters from being accepted).
+ * Rejects any unexpected or duplicate query parameters (e.g., `amount=500&amount=600` or extra PII keys).
  */
 export function hasUnexpectedActionQueryParams(searchParams: URLSearchParams): boolean {
+  const seen = new Set<string>();
   for (const key of searchParams.keys()) {
-    if (!ALLOWED_ACTION_QUERY_KEYS.has(key)) {
+    if (!ALLOWED_ACTION_QUERY_KEYS.has(key) || seen.has(key)) {
       return true;
     }
+    seen.add(key);
   }
   return false;
 }

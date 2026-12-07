@@ -131,8 +131,9 @@ export function TakeHomeApp({ initialReceipt }: TakeHomeAppProps) {
   const walletReqIdRef = useRef(0);
 
   const fetchQuote = useCallback(
-    async (nextFiat: FiatCode, nextAsset: CashoutAsset, nextAmount: number, nextRegion: string) => {
-      if (!Number.isFinite(nextAmount) || nextAmount <= 0) return;
+    async (nextFiat: FiatCode, nextAsset: CashoutAsset, nextAmountRaw: string | number, nextRegion: string) => {
+      const trimmedAmount = typeof nextAmountRaw === 'string' ? nextAmountRaw.trim() : String(nextAmountRaw);
+      if (!trimmedAmount) return;
 
       // Cancel any in-flight older request so out-of-order responses never overwrite newer selections
       quoteAbortRef.current?.abort();
@@ -144,7 +145,7 @@ export function TakeHomeApp({ initialReceipt }: TakeHomeAppProps) {
       setErrorMsg(null);
       try {
         const res = await fetch(
-          `/api/quote?fiat=${encodeURIComponent(nextFiat)}&asset=${encodeURIComponent(nextAsset)}&amount=${encodeURIComponent(String(nextAmount))}&region=${encodeURIComponent(nextRegion)}`,
+          `/api/quote?fiat=${encodeURIComponent(nextFiat)}&asset=${encodeURIComponent(nextAsset)}&amount=${encodeURIComponent(trimmedAmount)}&region=${encodeURIComponent(nextRegion)}`,
           { cache: 'no-store', signal: controller.signal },
         );
         const data = (await res.json()) as QuoteReceipt & { error?: string };
@@ -154,7 +155,10 @@ export function TakeHomeApp({ initialReceipt }: TakeHomeAppProps) {
           return;
         }
         setReceipt(data);
-        setSelectedRouteKey(data.summary.bestRouteKey);
+        // Preserve user's chosen route across re-quotes as long as it remains ranked!
+        setSelectedRouteKey((prev) =>
+          prev && data.rankedRoutes.some((r) => r.routeKey === prev) ? prev : data.summary.bestRouteKey,
+        );
       } catch (err) {
         if (err instanceof DOMException && err.name === 'AbortError') return;
         if (quoteReqIdRef.current !== reqId) return;
@@ -180,21 +184,21 @@ export function TakeHomeApp({ initialReceipt }: TakeHomeAppProps) {
     const params = new URLSearchParams(window.location.search);
     const qFiat = params.get('fiat')?.toUpperCase() as FiatCode | null;
     const qAsset = params.get('asset')?.toUpperCase() as CashoutAsset | null;
-    const qAmt = Number(params.get('amount'));
+    const qAmtStr = params.get('amount')?.trim() ?? '';
     if (
       qFiat &&
       FIAT_ORDER.includes(qFiat) &&
       qAsset &&
       (['USDC', 'USDT', 'SOL'] as CashoutAsset[]).includes(qAsset) &&
-      Number.isFinite(qAmt) &&
-      qAmt > 0
+      /^\d+(\.\d+)?$/.test(qAmtStr) &&
+      Number(qAmtStr) > 0
     ) {
       const nextRegion = qFiat === 'EUR' ? 'EEA' : qFiat === 'TWD' ? 'TW' : 'GLOBAL';
       setFiat(qFiat);
       setAsset(qAsset);
-      setAmountInput(String(qAmt));
+      setAmountInput(qAmtStr);
       setRegion(nextRegion);
-      void fetchQuote(qFiat, qAsset, qAmt, nextRegion);
+      void fetchQuote(qFiat, qAsset, qAmtStr, nextRegion);
     }
   }, [fetchQuote]);
 
@@ -230,11 +234,12 @@ export function TakeHomeApp({ initialReceipt }: TakeHomeAppProps) {
 
   const handleSubmitQuote = (e: React.FormEvent) => {
     e.preventDefault();
-    if (!Number.isFinite(numericAmount) || numericAmount <= 0) {
-      setErrorMsg('Please enter an amount greater than 0.');
+    const raw = amountInput.trim();
+    if (!raw || !/^\d+(\.\d+)?$/.test(raw)) {
+      setErrorMsg('Please enter a plain positive decimal amount.');
       return;
     }
-    void fetchQuote(fiat, asset, numericAmount, region);
+    void fetchQuote(fiat, asset, raw, region);
   };
 
   const applyPreset = (preset: (typeof PRESETS)[number]) => {
@@ -421,14 +426,14 @@ export function TakeHomeApp({ initialReceipt }: TakeHomeAppProps) {
                         type="button"
                         onClick={() => {
                           setAsset(a);
-                          const defaultAmt =
+                          const nextAmt =
                             a === 'SOL' && numericAmount > 50
-                              ? 3
+                              ? '3'
                               : a !== 'SOL' && numericAmount < 20
-                                ? 500
-                                : numericAmount;
-                          setAmountInput(String(defaultAmt));
-                          void fetchQuote(fiat, a, defaultAmt, region);
+                                ? '500'
+                                : amountInput.trim() || '500';
+                          setAmountInput(nextAmt);
+                          void fetchQuote(fiat, a, nextAmt, region);
                         }}
                         className={`rounded-lg px-3 py-1.5 text-xs font-bold transition ${
                           asset === a ? 'bg-white text-teal-800 shadow-2xs' : 'text-slate-600 hover:text-slate-900'
@@ -457,7 +462,7 @@ export function TakeHomeApp({ initialReceipt }: TakeHomeAppProps) {
                           const nextRegion = code === 'EUR' ? 'EEA' : code === 'TWD' ? 'TW' : 'GLOBAL';
                           setFiat(code);
                           setRegion(nextRegion);
-                          void fetchQuote(code, asset, numericAmount || 500, nextRegion);
+                          void fetchQuote(code, asset, amountInput.trim() || '500', nextRegion);
                         }}
                         className={`flex flex-col items-start rounded-xl border px-3 py-2 text-left transition ${
                           active
@@ -486,7 +491,7 @@ export function TakeHomeApp({ initialReceipt }: TakeHomeAppProps) {
                   onChange={(e) => {
                     const next = e.target.value;
                     setRegion(next);
-                    void fetchQuote(fiat, asset, numericAmount || 500, next);
+                    void fetchQuote(fiat, asset, amountInput.trim() || '500', next);
                   }}
                   className="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-semibold text-slate-800"
                 >

@@ -240,6 +240,10 @@ async function fetchLiveFromTier(
       }
     }
 
+    if (deduped.size === 0) {
+      return { snapshot: null, authFailed: false };
+    }
+
     const nowMs = Date.now();
     return {
       authFailed: false,
