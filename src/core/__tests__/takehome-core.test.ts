@@ -1406,7 +1406,10 @@ describe('TakeHome R4 regression suite — plan storage, quote matching, shared 
 
     expect(keyEnumCalls).toBe(0);
     expect(readLog).not.toContain(routeASlotKey);
-    expect(readLog).not.toContain(routeAFlowKey);
+    // R39: `getLegacyR33AmbItemKeysForRef` audits non-null presence of all tracked keys (including `routeAFlowKey`)
+    // so equal-length `delete(completed_flow_v1:A) + set(fact_amb_item_v1:B)` cannot bypass `AMBIGUOUS` lock on B;
+    // Route A remains strictly read-only (`writeLog` untouched, `keyEnumCalls === 0`, `routeASlotKey` untouched).
+    expect(isoRaw[routeAFlowKey]).toBe('2026-12-07T03:10:00.000Z');
     expect(writeLog).not.toContain(routeASlotKey);
     expect(writeLog).not.toContain(routeAFlowKey);
     expect(writeLog).not.toContain('takehome_plan_v5_index');
@@ -6405,9 +6408,8 @@ describe('TakeHome R4 regression suite — plan storage, quote matching, shared 
       expect(nonEnumPeerMap.has(`takehome_fact_ambiguous_v1:${nonEnumPeerRef}`)).toBe(false);
 
       // 22b. R37 High #2: Synchronous re-entry triggered INSIDE `storage.setItem(ambKey)` (while `amb_slot:0`
-      // fails quota) MUST converge nested return, outer return, and persisted `ambKey` on whichever call
-      // durably committed first — covering BOTH pre-write hooks (nested commits first, outer heals `ambKey`)
-      // AND post-write hooks (outer commits first, nested observes outer)!
+      // fails quota) MUST converge nested return, outer return, and persisted `ambKey` on outer's in-flight write
+      // (nothing durable anchors the nested fact) — covering BOTH pre-write and post-write hooks!
       const inFlightReentRef = '5ZWj7a1f8tWkjBESHKgrLmXshuXxqeY9SYcfbshpAqQE';
       const inFlightAmbKey = `takehome_fact_ambiguous_v1:${inFlightReentRef}`;
       const inFlightMap = new Map<string, string>();
@@ -6451,10 +6453,10 @@ describe('TakeHome R4 regression suite — plan storage, quote matching, shared 
         ),
       );
       expect(firedInFlightNested).toBe(true);
-      expect(nestedReturnedDetail).toBe('nested reentrant writer');
-      expect(outerInFlightRes.probeDetail).toBe('nested reentrant writer');
+      expect(nestedReturnedDetail).toBe('outer in-flight first writer');
+      expect(outerInFlightRes.probeDetail).toBe('outer in-flight first writer');
       expect((JSON.parse(inFlightMap.get(inFlightAmbKey)!) as { detail: string }).detail).toBe(
-        'nested reentrant writer',
+        'outer in-flight first writer',
       );
 
       const postWriteReentRef = '5ZWj7a1f8tWkjBESHKgrLmXshuXxqeY9SYcfbshpAqQG';
@@ -6535,7 +6537,7 @@ describe('TakeHome R4 regression suite — plan storage, quote matching, shared 
 
       // 22d. R37 Medium #4: Hash-colliding `__idx__` slot across two gated Workers (`hashSlot(keyA) === hashSlot(keyB)`)
       // where B overwrites A's `__idx__` slot AND submits a stale `takehome_plan_v5_index` snapshot MUST still preserve
-      // BOTH receipts in `takehome_plan_v5_index`, `loadPlanForSlot`, and `loadCompletedFlowsFromStorage` via `__qtrie__`!
+      // BOTH receipts in `takehome_plan_v5_index`, `loadPlanForSlot`, and `loadCompletedFlowsFromStorage` via `__idx__` repair!
       const hashSlot64 = (key: string): number => {
         let h = 0;
         for (let i = 0; i < key.length; i += 1) h = (h * 31 + key.charCodeAt(i)) >>> 0;
@@ -6702,6 +6704,266 @@ describe('TakeHome R4 regression suite — plan storage, quote matching, shared 
       expect(Object.keys(loadCompletedFlowsFromStorage(colFreshReader))).toEqual(
         expect.arrayContaining([colRefA, colRefB]),
       );
+      // Even if shared `takehome_plan_v5_index` is left stale (`[colKeyB]`), repaired `__idx__` slots recover BOTH!
+      colFinalMap['takehome_plan_v5_index'] = JSON.stringify([colKeyB]);
+      const colStaleIndexReader: StorageLike = {
+        getItem: (k) => colFinalMap[k] ?? null,
+        setItem: (k, v) => {
+          colFinalMap[k] = v;
+        },
+        get length() {
+          return Object.keys(colFinalMap).length;
+        },
+        key() {
+          throw new DOMException('Enumeration blocked', 'SecurityError');
+        },
+      };
+      expect(loadPlanForSlot(colStaleIndexReader, swapRoute.routeKey, '3000000000')?.probeReference).toBe(
+        colRefA,
+      );
+      expect(Object.keys(loadCompletedFlowsFromStorage(colStaleIndexReader)).sort()).toEqual(
+        [colRefA, colRefB].sort(),
+      );
+
+      // 23a. R38 High #1: Non-quota errors carrying `code: 22` (`InvalidStateError`) or plain non-Error records
+      // `{ message: 'QuotaExceededError: ...' }` MUST NOT trigger unlocked single-writer quota fallback!
+      const assertNonQuotaLockErrorRejected = (nonQuotaErr: unknown) => {
+        const nqMap = new Map<string, string>();
+        const nqStorage: StorageLike = {
+          getItem: (k) => nqMap.get(k) ?? null,
+          setItem: (key, value) => {
+            if (key.startsWith('takehome_amb_lock_b_v1:')) {
+              throw nonQuotaErr;
+            }
+            nqMap.set(key, value);
+          },
+          get length() {
+            return nqMap.size;
+          },
+          key: (i) => [...nqMap.keys()][i] ?? null,
+        };
+        const nqRes = savePlanToStorage(
+          nqStorage,
+          applyOnChainProbeResult(
+            { ...basePlan, swapCompleted: true },
+            {
+              status: 'AMBIGUOUS',
+              signature: null,
+              slot: null,
+              checkedAt: '2026-12-07T11:04:00.000Z',
+              detail: 'Non-quota lock error must fail closed',
+            },
+          ),
+        );
+        expect(isTemporaryUnreadableAmbiguousLock(nqRes)).toBe(true);
+        expect(nqMap.has(`takehome_fact_ambiguous_v1:${basePlan.probeReference}`)).toBe(false);
+      };
+      assertNonQuotaLockErrorRejected(
+        Object.assign(new Error('Lock storage disabled'), { name: 'InvalidStateError', code: 22 }),
+      );
+      assertNonQuotaLockErrorRejected({ message: 'QuotaExceededError: plain record' });
+
+      // 23b. R38 High #2: When `amb_slot:0` AND post-write healing both hit byte-capacity `QuotaExceededError`
+      // after a longer inner detail is preempted by outer's in-flight shorter write, inner, outer, and fresh
+      // readers MUST still converge on the identical persisted detail!
+      const capReentRef = '5ZWj7a1f8tWkjBESHKgrLmXshuXxqeY9SYcfbshpAqQH';
+      const capPrimaryKey = `takehome_fact_ambiguous_v1:${capReentRef}`;
+      const capSlotZeroKey = `takehome_fact_amb_slot_v1:${capReentRef}:0`;
+      const capMap = new Map<string, string>();
+      const capQuotaErr = new DOMException('No spare bytes', 'QuotaExceededError');
+      const capLongDetail = 'inner first '.repeat(60);
+      let capNestedDetail: string | undefined;
+      let capStarted = false;
+      let capByteLimit = Infinity;
+      const capBytesUsed = () =>
+        [...capMap].reduce((total, [k, v]) => total + k.length + v.length, 0);
+      const capStorage: StorageLike = {
+        getItem: (k) => capMap.get(k) ?? null,
+        setItem: (key, value) => {
+          if (key === capSlotZeroKey) throw capQuotaErr;
+          if (key === capPrimaryKey && !capStarted) {
+            capStarted = true;
+            capNestedDetail = savePlanToStorage(
+              capStorage,
+              applyOnChainProbeResult(
+                { ...basePlan, probeReference: capReentRef, swapCompleted: true },
+                {
+                  status: 'AMBIGUOUS',
+                  signature: null,
+                  slot: null,
+                  checkedAt: '2026-12-07T11:04:00.000Z',
+                  detail: capLongDetail,
+                },
+              ),
+            ).probeDetail;
+            const before = capBytesUsed();
+            capMap.set(key, value);
+            if (before > capBytesUsed()) {
+              capMap.set('other feature', 'x'.repeat(before - capBytesUsed()));
+            }
+            capByteLimit = capBytesUsed();
+            return;
+          }
+          const old = capMap.get(key);
+          const delta = old === undefined ? key.length + value.length : value.length - old.length;
+          if (capBytesUsed() + delta > capByteLimit) {
+            throw capQuotaErr;
+          }
+          capMap.set(key, value);
+        },
+        get length() {
+          return capMap.size;
+        },
+        key: (i) => [...capMap.keys()][i] ?? null,
+      };
+      const capOuterRes = savePlanToStorage(
+        capStorage,
+        applyOnChainProbeResult(
+          { ...basePlan, probeReference: capReentRef, swapCompleted: true },
+          {
+            status: 'AMBIGUOUS',
+            signature: null,
+            slot: null,
+            checkedAt: '2026-12-07T11:04:00.000Z',
+            detail: 'outer second',
+          },
+        ),
+      );
+      const capFreshLoaded = loadPlanForSlot(useMapAdapter(capMap), swapRoute.routeKey, '3000000000');
+      expect(capNestedDetail).toBe('outer second');
+      expect(capOuterRes.probeDetail).toBe('outer second');
+      expect((JSON.parse(capMap.get(capPrimaryKey)!) as { detail: string }).detail).toBe('outer second');
+      expect(capFreshLoaded?.probeDetail).toBe('outer second');
+
+      // 23c. R38 High #3: Synchronous re-entry on TWO INDEPENDENT `StorageLike` backing stores sharing the same
+      // `probeReference` MUST NEVER leak inner's detail into outer's store or outer's detail into inner's store!
+      const indepRef = '5ZWj7a1f8tWkjBESHKgrLmXshuXxqeY9SYcfbshpAqQJ';
+      const indepPrimaryKey = `takehome_fact_ambiguous_v1:${indepRef}`;
+      const indepSlotZeroKey = `takehome_fact_amb_slot_v1:${indepRef}:0`;
+      const indepOuterMap = new Map<string, string>();
+      const indepInnerMap = new Map<string, string>();
+      const indepInnerAdapter = useMapAdapter(indepInnerMap);
+      const origIndepInnerSet = indepInnerAdapter.setItem;
+      indepInnerAdapter.setItem = (k, v) => {
+        if (k === indepSlotZeroKey) throw new DOMException('No slot bytes', 'QuotaExceededError');
+        origIndepInnerSet(k, v);
+      };
+      const indepOuterAdapter = useMapAdapter(indepOuterMap);
+      const origIndepOuterSet = indepOuterAdapter.setItem;
+      let indepFired = false;
+      let indepNestedDetail: string | undefined;
+      indepOuterAdapter.setItem = (k, v) => {
+        if (k === indepSlotZeroKey) throw new DOMException('No slot bytes', 'QuotaExceededError');
+        if (k === indepPrimaryKey && !indepFired) {
+          indepFired = true;
+          indepNestedDetail = savePlanToStorage(
+            indepInnerAdapter,
+            applyOnChainProbeResult(
+              { ...basePlan, probeReference: indepRef, swapCompleted: true },
+              {
+                status: 'AMBIGUOUS',
+                signature: null,
+                slot: null,
+                checkedAt: '2026-12-07T11:04:00.000Z',
+                detail: 'inner store',
+              },
+            ),
+          ).probeDetail;
+        }
+        origIndepOuterSet(k, v);
+      };
+      const indepOuterRes = savePlanToStorage(
+        indepOuterAdapter,
+        applyOnChainProbeResult(
+          { ...basePlan, probeReference: indepRef, swapCompleted: true },
+          {
+            status: 'AMBIGUOUS',
+            signature: null,
+            slot: null,
+            checkedAt: '2026-12-07T11:04:00.000Z',
+            detail: 'outer store',
+          },
+        ),
+      );
+      expect(indepNestedDetail).toBe('inner store');
+      expect(indepOuterRes.probeDetail).toBe('outer store');
+      expect((JSON.parse(indepInnerMap.get(indepPrimaryKey)!) as { detail: string }).detail).toBe('inner store');
+      expect((JSON.parse(indepOuterMap.get(indepPrimaryKey)!) as { detail: string }).detail).toBe('outer store');
+
+      // 23d. R38 Medium #1: Equal-length replacement deleting Route A's tracked `takehome_completed_flow_v1:` key
+      // and inserting a bare R33 `amb_item` for Route B MUST immediately lock Route B on the SAME warm adapter!
+      const crossDelMap = new Map<string, string>();
+      const crossDelStorage = useMapAdapter(crossDelMap);
+      const crossRefB = '5ZWj7a1f8tWkjBESHKgrLmXshuXxqeY9SYcfbshpAqQK';
+      const crossUnlockedB = {
+        ...donePlan,
+        probeReference: crossRefB,
+        routeKey: 'kraken_usdc_eur',
+        inputAmountAtomic: '500000000',
+        remainderCompletedAt: null,
+      };
+      savePlanToStorage(crossDelStorage, donePlan);
+      savePlanToStorage(crossDelStorage, crossUnlockedB);
+      expect(loadPlanForSlot(crossDelStorage, crossUnlockedB.routeKey, crossUnlockedB.inputAmountAtomic)?.probeStatus).toBe(
+        'CREDIT_USER_ATTESTED',
+      );
+      const crossPrevSize = crossDelMap.size;
+      expect(crossDelMap.delete(`takehome_completed_flow_v1:${donePlan.probeReference}`)).toBe(true);
+      crossDelMap.set(
+        `takehome_fact_amb_item_v1:${crossRefB}:00000001_deadbeef`,
+        JSON.stringify({
+          checkedAt: '2026-12-07T11:01:00.000Z',
+          detail: 'Legacy lock replaced other route completion key',
+        }),
+      );
+      expect(crossDelMap.size).toBe(crossPrevSize);
+      const crossWarmLoaded = loadPlanForSlot(
+        crossDelStorage,
+        crossUnlockedB.routeKey,
+        crossUnlockedB.inputAmountAtomic,
+      );
+      expect(crossWarmLoaded?.probeStatus).toBe('AMBIGUOUS');
+      expect(isRemainderUnlocked(crossWarmLoaded!)).toBe(false);
+
+      // 23e. R38 Medium #2: Tight finite-capacity non-enumerable adapters (8-key limit AND 4 KiB byte limit)
+      // allowing only `takehome_done_plan_v6:` and `takehome_plan_v5_index` MUST fit and recover two full receipts!
+      for (const mode of ['8-keys', '4096-bytes'] as const) {
+        const finiteMap = new Map<string, string>();
+        const finiteStorage: StorageLike = {
+          getItem: (key) => finiteMap.get(key) ?? null,
+          setItem: (key, value) => {
+            if (!key.startsWith('takehome_done_plan_v6:') && key !== 'takehome_plan_v5_index') {
+              throw new DOMException('Restricted namespace', 'QuotaExceededError');
+            }
+            if (mode === '8-keys') {
+              if (!finiteMap.has(key) && finiteMap.size === 8) {
+                throw new DOMException('Capacity exhausted', 'QuotaExceededError');
+              }
+            } else {
+              const rest = [...finiteMap].filter(([storedKey]) => storedKey !== key);
+              const nextBytes = [...rest, [key, value] as [string, string]].reduce(
+                (sum, [k, v]) => sum + Buffer.byteLength(k) + Buffer.byteLength(v),
+                0,
+              );
+              if (nextBytes > 4096) {
+                throw new DOMException('Capacity exhausted', 'QuotaExceededError');
+              }
+            }
+            finiteMap.set(key, value);
+          },
+        };
+        const finiteDoneB = { ...crossUnlockedB, remainderCompletedAt: donePlan.remainderCompletedAt };
+        savePlanToStorage(finiteStorage, donePlan);
+        savePlanToStorage(finiteStorage, finiteDoneB);
+        expect(
+          finiteMap.has(
+            buildDonePlanSlotKey(finiteDoneB.routeKey, finiteDoneB.inputAmountAtomic, finiteDoneB.probeReference),
+          ),
+        ).toBe(true);
+        expect(Object.keys(loadCompletedFlowsFromStorage({ ...finiteStorage })).sort()).toEqual(
+          [donePlan.probeReference, finiteDoneB.probeReference].sort(),
+        );
+      }
     },
     25_000,
   );

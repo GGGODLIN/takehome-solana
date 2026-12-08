@@ -33,7 +33,7 @@ export const DONE_SLOT_BY_REF_KEY_PREFIX = 'takehome_done_ref_key_v1:';
 const DONE_IN_NAMESPACE_META_PREFIX = 'takehome_done_plan_v6:__';
 const DONE_IN_NAMESPACE_REF_KEY_PREFIX = 'takehome_done_plan_v6:__ref__::';
 const DONE_IN_NAMESPACE_IDX_SLOT_PREFIX = 'takehome_done_plan_v6:__idx__::';
-const DONE_IN_NAMESPACE_QTRIE_PREFIX = 'takehome_done_plan_v6:__qtrie__:';
+const DONE_IN_NAMESPACE_ALL_INDEX_KEY = 'takehome_done_plan_v6:__all__';
 const FALLBACK_INDEX_SLOT_KEY_PREFIX = 'takehome_plan_v5_idx_slot_v1:';
 const AMB_LOCK_X_KEY_PREFIX = 'takehome_amb_lock_x_v1:';
 const AMB_LOCK_Y_KEY_PREFIX = 'takehome_amb_lock_y_v1:';
@@ -53,8 +53,7 @@ const DONE_IN_NAMESPACE_IDX_SLOT_COUNT = 64;
 const AMB_LOCK_PEER_SLOTS = 8;
 const AMB_LOCK_STALE_TTL_MS = 30_000;
 const AMB_LOCK_WAIT_BUDGET_MS = 2_500;
-const SAME_THREAD_AMB_LOCKS_SYMBOL = Symbol.for('takehome.sameThreadAmbLocks.v2');
-const SAME_THREAD_AMB_WRITE_EPOCH_SYMBOL = Symbol.for('takehome.sameThreadAmbWriteEpoch.v1');
+const SAME_THREAD_AMB_LOCKS_SYMBOL = Symbol.for('takehome.sameThreadAmbLocks.v3');
 const MAX_TRACKED_TRIE_SCOPES = 512;
 
 const ADAPTER_KNOWN_SLOT_KEYS = new WeakMap<StorageLike, Set<string>>();
@@ -1299,14 +1298,10 @@ function getLegacyR33AmbItemKeysForRef(
     ourKeys.size === curLen &&
     cached.expectedLength === curLen
   ) {
-    // Verify our tracked keys still exist so an equal-length delete(ourKey) + set(legacyAmbItem)
-    // substitution can never masquerade as an unchanged key set! (Skip cross-route `completed_flow_v1:`
-    // and `plan_v5:` keys to preserve strict single-slot read isolation across unrelated routes.)
+    // Verify EVERY tracked key in `ourKeys` still exists (`value !== null`) with zero exemptions so an
+    // equal-length `delete(anyTrackedKey) + set(legacyAmbItem)` substitution can never bypass R33 detection!
     let allOurKeysPresent = true;
-    const ownFlowKey = `${COMPLETED_FLOW_KEY_PREFIX}${probeReference}`;
     for (const okKey of ourKeys) {
-      if (okKey.startsWith(COMPLETED_FLOW_KEY_PREFIX) && okKey !== ownFlowKey) continue;
-      if (okKey.startsWith(PLAN_SLOT_KEY_PREFIX) && !okKey.endsWith(`::${probeReference}`)) continue;
       const checkRes = tryStorageGetItem(storage, okKey);
       if (!checkRes.ok || checkRes.value === null) {
         allOurKeysPresent = false;
@@ -1452,57 +1447,98 @@ function inspectPersistedAmbSlots(
 }
 
 interface SameThreadAmbLockState {
+  storage: StorageLike;
+  writerId: string;
+  myBKey: string | null;
   acquired: boolean;
   unlockedSingleWriterQuotaFallback: boolean;
+  writeEpoch: number;
+  inFlightPrimaryFact: AmbiguousFact | null;
   nestedCommittedFacts: AmbiguousFact[];
 }
 
-function getSameThreadAmbLockMap(): Map<string, SameThreadAmbLockState> {
-  const g = globalThis as unknown as Record<symbol, Map<string, SameThreadAmbLockState> | undefined>;
+function getSameThreadAmbLockMap(): Map<string, SameThreadAmbLockState[]> {
+  const g = globalThis as unknown as Record<symbol, Map<string, SameThreadAmbLockState[]> | undefined>;
   let map = g[SAME_THREAD_AMB_LOCKS_SYMBOL];
   if (!map) {
-    map = new Map<string, SameThreadAmbLockState>();
+    map = new Map<string, SameThreadAmbLockState[]>();
     g[SAME_THREAD_AMB_LOCKS_SYMBOL] = map;
   }
   return map;
 }
 
-function getSameThreadAmbWriteEpochMap(): Map<string, number> {
-  const g = globalThis as unknown as Record<symbol, Map<string, number> | undefined>;
-  let map = g[SAME_THREAD_AMB_WRITE_EPOCH_SYMBOL];
-  if (!map) {
-    map = new Map<string, number>();
-    g[SAME_THREAD_AMB_WRITE_EPOCH_SYMBOL] = map;
+function pushSameThreadAmbLockState(probeReference: string, state: SameThreadAmbLockState): void {
+  const map = getSameThreadAmbLockMap();
+  const list = map.get(probeReference);
+  if (list) {
+    list.push(state);
+  } else {
+    map.set(probeReference, [state]);
   }
-  return map;
 }
 
-function getSameThreadAmbWriteEpoch(probeReference: string): number {
-  return getSameThreadAmbWriteEpochMap().get(probeReference) ?? 0;
+function removeSameThreadAmbLockState(probeReference: string, state: SameThreadAmbLockState): void {
+  const map = getSameThreadAmbLockMap();
+  const list = map.get(probeReference);
+  if (!list) return;
+  const idx = list.indexOf(state);
+  if (idx >= 0) {
+    list.splice(idx, 1);
+  }
+  if (list.length === 0) {
+    map.delete(probeReference);
+  }
 }
 
-function bumpSameThreadAmbWriteEpoch(probeReference: string): void {
-  const map = getSameThreadAmbWriteEpochMap();
-  map.set(probeReference, (map.get(probeReference) ?? 0) + 1);
+function findMatchingSameThreadAmbLockState(
+  probeReference: string,
+  storage: StorageLike,
+): SameThreadAmbLockState | undefined {
+  const list = getSameThreadAmbLockMap().get(probeReference);
+  if (!list || list.length === 0) return undefined;
+  const now = Date.now();
+  for (let i = list.length - 1; i >= 0; i -= 1) {
+    const candidate = list[i]!;
+    if (candidate.storage === storage) {
+      return candidate;
+    }
+    if (candidate.myBKey !== null) {
+      const observed = parseLiveAmbLockToken(safeStorageGetItem(storage, candidate.myBKey), now);
+      if (observed.owner === candidate.writerId) {
+        return candidate;
+      }
+    }
+  }
+  return undefined;
 }
 
 function isQuotaExceededStorageError(err: unknown): boolean {
   if (!err || typeof err !== 'object') return false;
+  const tag = Object.prototype.toString.call(err);
+  const isErrorLikeInstance =
+    err instanceof Error ||
+    (typeof DOMException !== 'undefined' && err instanceof DOMException) ||
+    tag === '[object Error]' ||
+    tag === '[object DOMException]';
+  if (!isErrorLikeInstance) return false;
+
   const maybeErr = err as { name?: unknown; message?: unknown; code?: unknown };
   const name = typeof maybeErr.name === 'string' ? maybeErr.name : '';
   const message = typeof maybeErr.message === 'string' ? maybeErr.message : '';
   if (
     name === 'QuotaExceededError' ||
     name === 'NS_ERROR_DOM_QUOTA_REACHED' ||
-    maybeErr.code === 22 ||
-    maybeErr.code === 1014
+    name === 'QUOTA_EXCEEDED_ERR'
   ) {
     return true;
   }
-  if (name === '' || name === 'Error') {
-    return /^(QuotaExceededError|NS_ERROR_DOM_QUOTA_REACHED)\b/i.test(message.trim());
+  if (name !== '' && name !== 'Error') {
+    return false;
   }
-  return false;
+  if (maybeErr.code === 22 || maybeErr.code === 1014) {
+    return true;
+  }
+  return /^(QuotaExceededError|NS_ERROR_DOM_QUOTA_REACHED)\b/i.test(message.trim());
 }
 
 function generateUniqueAmbWriterId(): string {
@@ -1646,6 +1682,10 @@ interface CrossWorkerAmbLockContext {
   acquired: boolean;
   unlockedSingleWriterQuotaFallback: boolean;
   renewLease: () => void;
+  getWriteEpoch: () => number;
+  bumpWriteEpoch: () => void;
+  getInFlightPrimaryFact: () => AmbiguousFact | null;
+  setInFlightPrimaryFact: (fact: AmbiguousFact | null) => void;
   recordCommittedFact: (fact: AmbiguousFact) => void;
   getEarliestCommittedFact: () => AmbiguousFact | null;
 }
@@ -1663,13 +1703,22 @@ function withCrossWorkerAmbLock<T>(
   probeReference: string,
   fn: (ctx: CrossWorkerAmbLockContext) => T,
 ): T {
-  const sameThreadMap = getSameThreadAmbLockMap();
-  const outerState = sameThreadMap.get(probeReference);
+  const outerState = findMatchingSameThreadAmbLockState(probeReference, storage);
   if (outerState !== undefined) {
     return fn({
       acquired: outerState.acquired,
       unlockedSingleWriterQuotaFallback: outerState.unlockedSingleWriterQuotaFallback,
       renewLease: () => {},
+      getWriteEpoch: () => outerState.writeEpoch,
+      bumpWriteEpoch: () => {
+        outerState.writeEpoch += 1;
+      },
+      getInFlightPrimaryFact: () => outerState.inFlightPrimaryFact,
+      setInFlightPrimaryFact: (next) => {
+        if (outerState.inFlightPrimaryFact === null || next === null) {
+          outerState.inFlightPrimaryFact = next;
+        }
+      },
       recordCommittedFact: (fact) => {
         outerState.nestedCommittedFacts.push(fact);
       },
@@ -1695,23 +1744,36 @@ function withCrossWorkerAmbLock<T>(
       myBVerify.ok &&
       myBVerify.value === null;
     const fbState: SameThreadAmbLockState = {
+      storage,
+      writerId,
+      myBKey: null,
       acquired: false,
       unlockedSingleWriterQuotaFallback: canSingleWriterQuotaFallback,
+      writeEpoch: 0,
+      inFlightPrimaryFact: null,
       nestedCommittedFacts: [],
     };
-    sameThreadMap.set(probeReference, fbState);
+    pushSameThreadAmbLockState(probeReference, fbState);
     try {
       return fn({
         acquired: false,
         unlockedSingleWriterQuotaFallback: canSingleWriterQuotaFallback,
         renewLease: () => {},
+        getWriteEpoch: () => fbState.writeEpoch,
+        bumpWriteEpoch: () => {
+          fbState.writeEpoch += 1;
+        },
+        getInFlightPrimaryFact: () => fbState.inFlightPrimaryFact,
+        setInFlightPrimaryFact: (next) => {
+          fbState.inFlightPrimaryFact = next;
+        },
         recordCommittedFact: (fact) => {
           fbState.nestedCommittedFacts.push(fact);
         },
         getEarliestCommittedFact: () => fbState.nestedCommittedFacts[0] ?? null,
       });
     } finally {
-      sameThreadMap.delete(probeReference);
+      removeSameThreadAmbLockState(probeReference, fbState);
     }
   }
 
@@ -1820,23 +1882,36 @@ function withCrossWorkerAmbLock<T>(
   };
 
   const liveState: SameThreadAmbLockState = {
+    storage,
+    writerId,
+    myBKey,
     acquired,
     unlockedSingleWriterQuotaFallback: false,
+    writeEpoch: 0,
+    inFlightPrimaryFact: null,
     nestedCommittedFacts: [],
   };
-  sameThreadMap.set(probeReference, liveState);
+  pushSameThreadAmbLockState(probeReference, liveState);
   try {
     return fn({
       acquired,
       unlockedSingleWriterQuotaFallback: false,
       renewLease,
+      getWriteEpoch: () => liveState.writeEpoch,
+      bumpWriteEpoch: () => {
+        liveState.writeEpoch += 1;
+      },
+      getInFlightPrimaryFact: () => liveState.inFlightPrimaryFact,
+      setInFlightPrimaryFact: (next) => {
+        liveState.inFlightPrimaryFact = next;
+      },
       recordCommittedFact: (fact) => {
         liveState.nestedCommittedFacts.push(fact);
       },
       getEarliestCommittedFact: () => liveState.nestedCommittedFacts[0] ?? null,
     });
   } finally {
-    sameThreadMap.delete(probeReference);
+    removeSameThreadAmbLockState(probeReference, liveState);
     // Always release `lockYKey` whenever we still own it (including when we wrote `lockYKey` and timed out waiting for `peerB`)!
     try {
       const curY = parseLiveAmbLockToken(safeStorageGetItem(storage, lockYKey), Date.now());
@@ -2555,6 +2630,68 @@ function tryCommitAmbiguousFact(
           };
         }
 
+        const outerInFlight = lockCtx.getInFlightPrimaryFact();
+        if (outerInFlight !== null) {
+          const preInFlightState = inspectAmbiguousState(storage, probeReference, hintSlot, undefined, true);
+          if (
+            preInFlightState.status === 'completed_wins' ||
+            preInFlightState.status === 'unreadable_completed_wins'
+          ) {
+            return { earlyReturn: { won: false, fact: null } };
+          }
+          if (preInFlightState.status === 'ambiguous_wins') {
+            recordAmbSlotWitness(storage, probeReference, JSON.stringify(preInFlightState.fact));
+            authoritativeFact = preInFlightState.fact;
+            lockCtx.recordCommittedFact(preInFlightState.fact);
+            ambDurable = true;
+            return {};
+          }
+          // Pre-write re-entry: outer call's `storage.setItem(ambKey, outerStr)` frame is ALREADY executing on
+          // the call stack. Try anchoring our fact in `amb_slot:0` first: if `amb_slot:0` persists (e.g. `18a`),
+          // our first-committer fact is protected against outer's pending `ambKey` write; if `amb_slot:0` hits
+          // quota, converge on `outerInFlight` so outer's pending `ambKey` write never creates divergence!
+          const innerToWriteFact: AmbiguousFact = markerStillPhantom
+            ? { ...fact, hadPhantomCompletedMarker: true }
+            : fact;
+          recordAmbSlotWitness(storage, probeReference, JSON.stringify(innerToWriteFact));
+          const slotCheck = inspectPersistedAmbSlots(storage, probeReference, true);
+          if (slotCheck.earliestFact !== null) {
+            lockCtx.bumpWriteEpoch();
+            try {
+              setStorageItemTracked(storage, ambKey, JSON.stringify(slotCheck.earliestFact));
+            } catch {
+              // `amb_slot:0` is already durable on disk
+            }
+            authoritativeFact = slotCheck.earliestFact;
+            lockCtx.recordCommittedFact(slotCheck.earliestFact);
+            ambDurable = true;
+            return {};
+          }
+          const outerSerialized = JSON.stringify(outerInFlight);
+          lockCtx.bumpWriteEpoch();
+          let wroteOuter = false;
+          try {
+            setStorageItemTracked(storage, ambKey, outerSerialized);
+            wroteOuter = true;
+          } catch {
+            wroteOuter = false;
+          }
+          const verifyOuter = tryStorageGetItem(storage, ambKey);
+          const parsedOuter = verifyOuter.ok ? parsePersistedAmbiguousRaw(verifyOuter.value) : null;
+          if (wroteOuter && parsedOuter !== null) {
+            authoritativeFact = parsedOuter;
+            lockCtx.recordCommittedFact(parsedOuter);
+            ambDurable = true;
+          } else if (
+            (!verifyOuter.ok && !canConfirmKeyAbsentWithoutGetItem(storage, ambKey)) ||
+            (verifyOuter.ok && verifyOuter.value !== null)
+          ) {
+            authoritativeFact = createSynthesizedUnreadableAmbFact();
+            ambDurable = true;
+          }
+          return {};
+        }
+
         let abortedToExisting: AmbiguousFact | null = null;
         let abortedUnreadable = false;
         let readyToWrite = false;
@@ -2635,7 +2772,7 @@ function tryCommitAmbiguousFact(
           // Renew lease BEFORE the final pre-write `getItem(ambKey)` check so no hook inside `renewLease()`
           // can ever run between the final absence check and `setStorageItemTracked(storage, ambKey, ...)`!
           lockCtx.renewLease();
-          const epochBeforeFinalCheck = getSameThreadAmbWriteEpoch(probeReference);
+          const epochBeforeFinalCheck = lockCtx.getWriteEpoch();
           const finalPreSetAmb = tryStorageGetItem(storage, ambKey);
           if (!finalPreSetAmb.ok && !canConfirmKeyAbsentWithoutGetItem(storage, ambKey)) {
             const reAdj = reAdjudicateUnreadableAmb();
@@ -2646,8 +2783,7 @@ function tryCommitAmbiguousFact(
               return { earlyReturn: { won: true, fact: reAdj.fact } };
             }
           }
-          const nestedCommittedDuringCheck =
-            getSameThreadAmbWriteEpoch(probeReference) !== epochBeforeFinalCheck;
+          const nestedCommittedDuringCheck = lockCtx.getWriteEpoch() !== epochBeforeFinalCheck;
           if ((finalPreSetAmb.ok && finalPreSetAmb.value !== null) || nestedCommittedDuringCheck) {
             const latestRead = nestedCommittedDuringCheck ? tryStorageGetItem(storage, ambKey) : finalPreSetAmb;
             const finalExisting =
@@ -2676,18 +2812,21 @@ function tryCommitAmbiguousFact(
             (finalPreSetAmb.ok && finalPreSetAmb.value === null) ||
             isAmbiguousConfirmedAbsent(storage, probeReference)
           ) {
-            const epochBeforePrimarySet = getSameThreadAmbWriteEpoch(probeReference);
+            const epochBeforePrimarySet = lockCtx.getWriteEpoch();
             let primarySetOk = false;
             let skippedBecauseNestedAlreadyCommitted = false;
-            if (getSameThreadAmbWriteEpoch(probeReference) !== epochBeforePrimarySet) {
+            if (lockCtx.getWriteEpoch() !== epochBeforePrimarySet) {
               skippedBecauseNestedAlreadyCommitted = true;
             } else {
-              bumpSameThreadAmbWriteEpoch(probeReference);
+              lockCtx.bumpWriteEpoch();
+              lockCtx.setInFlightPrimaryFact(toWriteFact);
               try {
                 setStorageItemTracked(storage, ambKey, serializedToWrite);
                 primarySetOk = true;
               } catch {
                 primarySetOk = false;
+              } finally {
+                lockCtx.setInFlightPrimaryFact(null);
               }
             }
             const verifyAmb = tryStorageGetItem(storage, ambKey);
@@ -3195,86 +3334,32 @@ function readLegacySlotCandidates(
   return { payable, tombstones };
 }
 
-const DONE_QTRIE_HEX_DEPTH = 24;
-
-function computeDoneReceiptTrieHex(suffix: string): string {
-  let v0 = 0x736f6d65;
-  let v1 = 0x646f7261;
-  let v2 = 0x6c796765;
-  let v3 = 0x74656462 ^ suffix.length;
-  const mix = () => {
-    v0 = (v0 + v1) | 0;
-    v1 = ((v1 << 13) | (v1 >>> 19)) ^ v0;
-    v0 = ((v0 << 16) | (v0 >>> 16)) | 0;
-    v2 = (v2 + v3) | 0;
-    v3 = ((v3 << 16) | (v3 >>> 16)) ^ v2;
-    v0 = (v0 + v3) | 0;
-    v3 = ((v3 << 21) | (v3 >>> 11)) ^ v0;
-    v2 = (v2 + v1) | 0;
-    v1 = ((v1 << 17) | (v1 >>> 15)) ^ v2;
-    v2 = ((v2 << 16) | (v2 >>> 16)) | 0;
-  };
-  for (let i = 0; i < suffix.length; i += 1) {
-    const m = Math.imul(suffix.charCodeAt(i) + 1, 0x9e3779b1);
-    v3 ^= m;
-    mix();
-    mix();
-    v0 ^= m;
+function ensureDoneInNamespaceIdxSlot(storage: StorageLike, targetItemKey: string): boolean {
+  if (!targetItemKey.startsWith(DONE_PLAN_SLOT_KEY_PREFIX) || isInternalDoneMetaKey(targetItemKey)) {
+    return false;
   }
-  v2 ^= 0xff;
-  for (let r = 0; r < 4; r += 1) {
-    mix();
+  let hashSeed = 0;
+  for (let i = 0; i < targetItemKey.length; i += 1) {
+    hashSeed = (hashSeed * 31 + targetItemKey.charCodeAt(i)) >>> 0;
   }
-  const h0 = ((v0 ^ v1) >>> 0).toString(16).padStart(8, '0');
-  const h1 = ((v1 ^ v2) >>> 0).toString(16).padStart(8, '0');
-  const h2 = ((v2 ^ v3) >>> 0).toString(16).padStart(8, '0');
-  return `${h0}${h1}${h2}`;
-}
-
-function persistDoneInNamespaceQuaternaryTrie(storage: StorageLike, itemKey: string): void {
-  if (!itemKey.startsWith(DONE_PLAN_SLOT_KEY_PREFIX) || isInternalDoneMetaKey(itemKey)) return;
-  const suffix = itemKey.slice(DONE_PLAN_SLOT_KEY_PREFIX.length);
-  if (!suffix) return;
-  const hexPath = computeDoneReceiptTrieHex(suffix);
-  try {
-    setStorageItemTracked(storage, `${DONE_IN_NAMESPACE_QTRIE_PREFIX}L:${hexPath}`, itemKey);
-  } catch {
-    return;
-  }
-  for (let d = 1; d < DONE_QTRIE_HEX_DEPTH; d += 1) {
-    const branchKey = `${DONE_IN_NAMESPACE_QTRIE_PREFIX}B:${hexPath.slice(0, d)}`;
-    if (safeStorageGetItem(storage, branchKey) === '1') continue;
-    try {
-      setStorageItemTracked(storage, branchKey, '1');
-    } catch {
-      return;
-    }
-  }
-}
-
-function walkDoneInNamespaceQuaternaryTrie(storage: StorageLike): string[] {
-  const found: string[] = [];
-  const stack: string[] = [''];
-  while (stack.length > 0) {
-    const cur = stack.pop()!;
-    if (cur.length === DONE_QTRIE_HEX_DEPTH - 1) {
-      for (let i = 15; i >= 0; i -= 1) {
-        const leafPath = `${cur}${HEX_DIGITS[i]}`;
-        const leafVal = safeStorageGetItem(storage, `${DONE_IN_NAMESPACE_QTRIE_PREFIX}L:${leafPath}`);
-        if (leafVal && leafVal.startsWith(DONE_PLAN_SLOT_KEY_PREFIX) && !isInternalDoneMetaKey(leafVal)) {
-          found.push(leafVal);
-        }
+  for (let offset = 0; offset < DONE_IN_NAMESPACE_IDX_SLOT_COUNT; offset += 1) {
+    const idx = (hashSeed + offset) % DONE_IN_NAMESPACE_IDX_SLOT_COUNT;
+    const inNsSlotKey = `${DONE_IN_NAMESPACE_IDX_SLOT_PREFIX}${idx}`;
+    const curSlot = tryStorageGetItem(storage, inNsSlotKey);
+    if (!curSlot.ok) continue;
+    if (curSlot.value === targetItemKey) return true;
+    if (curSlot.value === null) {
+      try {
+        setStorageItemTracked(storage, inNsSlotKey, targetItemKey);
+      } catch {
+        return false;
       }
-      continue;
-    }
-    for (let i = 15; i >= 0; i -= 1) {
-      const next = `${cur}${HEX_DIGITS[i]}`;
-      if (safeStorageGetItem(storage, `${DONE_IN_NAMESPACE_QTRIE_PREFIX}B:${next}`) === '1') {
-        stack.push(next);
+      if (safeStorageGetItem(storage, inNsSlotKey) === targetItemKey) {
+        return true;
       }
     }
   }
-  return found;
+  return false;
 }
 
 function normalizeFallbackIndexEntry(entry: string): string {
@@ -3300,22 +3385,19 @@ function collectSlotItemKeysForFullScan(storage: StorageLike, probeReference?: s
     }
   }
 
-  let enumComplete = false;
   try {
     if (typeof storage.key === 'function') {
       const len = storage.length;
       if (typeof len === 'number' && Number.isInteger(len) && len >= 0) {
-        const seenAll = new Set<string>();
-        let sawInvalid = false;
         for (let i = 0; i < len; i += 1) {
           const k = storage.key(i);
-          if (typeof k !== 'string' || k.length === 0) {
-            sawInvalid = true;
-            continue;
-          }
-          seenAll.add(k);
+          if (typeof k !== 'string' || k.length === 0) continue;
           if (isInternalDoneMetaKey(k)) {
-            if (!k.startsWith(`${DONE_IN_NAMESPACE_QTRIE_PREFIX}B:`)) {
+            if (k === DONE_IN_NAMESPACE_ALL_INDEX_KEY) {
+              for (const entry of parseFallbackIndexArray(safeStorageGetItem(storage, k))) {
+                if (!isInternalDoneMetaKey(entry)) keys.add(normalizeFallbackIndexEntry(entry));
+              }
+            } else {
               const targetKey = safeStorageGetItem(storage, k);
               if (targetKey && targetKey.startsWith(DONE_PLAN_SLOT_KEY_PREFIX) && !isInternalDoneMetaKey(targetKey)) {
                 keys.add(targetKey);
@@ -3342,16 +3424,15 @@ function collectSlotItemKeysForFullScan(storage: StorageLike, probeReference?: s
             }
           }
         }
-        enumComplete = !sawInvalid && seenAll.size === len && storage.length === len;
       }
     }
   } catch {
-    enumComplete = false;
+    // Isolate storage enumeration errors
   }
 
-  if (!enumComplete) {
-    for (const trieDoneKey of walkDoneInNamespaceQuaternaryTrie(storage)) {
-      keys.add(trieDoneKey);
+  for (const entry of parseFallbackIndexArray(safeStorageGetItem(storage, DONE_IN_NAMESPACE_ALL_INDEX_KEY))) {
+    if (!isInternalDoneMetaKey(entry)) {
+      keys.add(normalizeFallbackIndexEntry(entry));
     }
   }
 
@@ -4262,8 +4343,8 @@ function registerItemInFallbackIndex(storage: StorageLike, itemKey: string): voi
   }
   RECENT_REGISTERED_FALLBACK_KEYS.add(itemKey);
 
-  // 1. Independent per-receipt O(1) lookup keys, collision-free reversible quaternary trie, & slot witnesses
-  //    inside `takehome_done_plan_v6:__*` so adapters allowing only `done_plan_v6` + shared index retain 100% of receipts!
+  // 1. Independent per-receipt O(1) lookup keys & open-addressed slot witnesses inside `takehome_done_plan_v6:__*`
+  //    (zero multi-key trie bloat so tight 8-key / 4 KiB budgets fit multiple full receipts!)
   if (itemKey.startsWith(DONE_PLAN_SLOT_KEY_PREFIX) && !isInternalDoneMetaKey(itemKey)) {
     const lastSep = itemKey.lastIndexOf('::');
     if (lastSep > 0) {
@@ -4281,28 +4362,7 @@ function registerItemInFallbackIndex(storage: StorageLike, itemKey: string): voi
         }
       }
     }
-    let hashSeed = 0;
-    for (let i = 0; i < itemKey.length; i += 1) {
-      hashSeed = (hashSeed * 31 + itemKey.charCodeAt(i)) >>> 0;
-    }
-    for (let offset = 0; offset < DONE_IN_NAMESPACE_IDX_SLOT_COUNT; offset += 1) {
-      const idx = (hashSeed + offset) % DONE_IN_NAMESPACE_IDX_SLOT_COUNT;
-      const inNsSlotKey = `${DONE_IN_NAMESPACE_IDX_SLOT_PREFIX}${idx}`;
-      const curSlot = tryStorageGetItem(storage, inNsSlotKey);
-      if (!curSlot.ok) continue;
-      if (curSlot.value === itemKey) break;
-      if (curSlot.value === null) {
-        try {
-          setStorageItemTracked(storage, inNsSlotKey, itemKey);
-        } catch {
-          break;
-        }
-        if (safeStorageGetItem(storage, inNsSlotKey) === itemKey) {
-          break;
-        }
-      }
-    }
-    persistDoneInNamespaceQuaternaryTrie(storage, itemKey);
+    ensureDoneInNamespaceIdxSlot(storage, itemKey);
   }
 
   for (let s = 0; s < FALLBACK_INDEX_SLOT_COUNT; s += 1) {
@@ -4322,8 +4382,8 @@ function registerItemInFallbackIndex(storage: StorageLike, itemKey: string): voi
     }
   }
 
-  // 2. Lock-free cumulative union update of shared `PLAN_SLOT_INDEX_KEY` absorbing all persisted slot witnesses!
-  const collectKnownPersistedItems = (target: Set<string>) => {
+  // 2. Lock-free cumulative union update of shared `PLAN_SLOT_INDEX_KEY` + Dekker repair of any collided `__idx__` slot!
+  const collectAndRepairKnownPersistedItems = (target: Set<string>): void => {
     const latestCache = ADAPTER_FALLBACK_INDEX_CACHE.get(storage);
     if (latestCache) {
       for (const k of latestCache) {
@@ -4335,15 +4395,17 @@ function registerItemInFallbackIndex(storage: StorageLike, itemKey: string): voi
         target.add(recentKey);
       }
     }
-    for (const trieDoneKey of walkDoneInNamespaceQuaternaryTrie(storage)) {
-      if (readSinglePlanItem(storage, trieDoneKey) !== null) {
-        target.add(trieDoneKey);
+    for (const entry of parseFallbackIndexArray(safeStorageGetItem(storage, DONE_IN_NAMESPACE_ALL_INDEX_KEY))) {
+      if (!isInternalDoneMetaKey(entry) && readSinglePlanItem(storage, entry) !== null) {
+        target.add(entry);
       }
     }
+    const seenInDoneIdx = new Set<string>();
     for (let s = 0; s < DONE_IN_NAMESPACE_IDX_SLOT_COUNT; s += 1) {
       const v = safeStorageGetItem(storage, `${DONE_IN_NAMESPACE_IDX_SLOT_PREFIX}${s}`);
       if (v && v.length > 0 && !isInternalDoneMetaKey(v) && readSinglePlanItem(storage, v) !== null) {
         target.add(v);
+        seenInDoneIdx.add(v);
       }
     }
     for (let s = 0; s < FALLBACK_INDEX_SLOT_COUNT; s += 1) {
@@ -4352,60 +4414,67 @@ function registerItemInFallbackIndex(storage: StorageLike, itemKey: string): voi
         target.add(v);
       }
     }
+    // A peer may have overwritten our colliding `__idx__` slot; re-home every known receipt that lost its slot.
+    for (const uk of target) {
+      if (uk.startsWith(DONE_PLAN_SLOT_KEY_PREFIX) && !isInternalDoneMetaKey(uk) && !seenInDoneIdx.has(uk)) {
+        ensureDoneInNamespaceIdxSlot(storage, uk);
+      }
+    }
   };
 
   const unionItems = new Set<string>([itemKey]);
   for (let spin = 0; spin < 8; spin += 1) {
-    let snapRaw: string | null = null;
-    try {
-      snapRaw = storage.getItem(PLAN_SLOT_INDEX_KEY);
-    } catch {
-      break;
-    }
+    const snapRaw =
+      safeStorageGetItem(storage, PLAN_SLOT_INDEX_KEY) ??
+      safeStorageGetItem(storage, DONE_IN_NAMESPACE_ALL_INDEX_KEY);
     const existingArr = parseFallbackIndexArray(snapRaw);
     for (const existing of existingArr) {
       unionItems.add(existing);
     }
-    if (spin > 0) {
-      collectKnownPersistedItems(unionItems);
-    }
+    collectAndRepairKnownPersistedItems(unionItems);
     const existingSet = new Set(existingArr);
-    let allPresent = true;
-    for (const wanted of unionItems) {
-      if (!existingSet.has(wanted)) {
-        allPresent = false;
-        break;
+    let allPresent = snapRaw !== null;
+    if (allPresent) {
+      for (const wanted of unionItems) {
+        if (!existingSet.has(wanted)) {
+          allPresent = false;
+          break;
+        }
       }
     }
     if (allPresent) break;
 
-    let preWriteRaw: string | null = null;
-    try {
-      preWriteRaw = storage.getItem(PLAN_SLOT_INDEX_KEY);
-    } catch {
-      break;
-    }
+    const preWriteRaw =
+      safeStorageGetItem(storage, PLAN_SLOT_INDEX_KEY) ??
+      safeStorageGetItem(storage, DONE_IN_NAMESPACE_ALL_INDEX_KEY);
     if (preWriteRaw !== snapRaw) {
       for (const item of parseFallbackIndexArray(preWriteRaw)) {
         unionItems.add(item);
       }
-      collectKnownPersistedItems(unionItems);
+      collectAndRepairKnownPersistedItems(unionItems);
       continue;
     }
 
     const seqBefore = localFallbackIndexMutationSeq;
     localFallbackIndexMutationSeq += 1;
     const serializedUnion = JSON.stringify(Array.from(unionItems));
+    let activeIndexKey = PLAN_SLOT_INDEX_KEY;
     try {
       setStorageItemTracked(storage, PLAN_SLOT_INDEX_KEY, serializedUnion);
     } catch {
-      break;
+      try {
+        setStorageItemTracked(storage, DONE_IN_NAMESPACE_ALL_INDEX_KEY, serializedUnion);
+        activeIndexKey = DONE_IN_NAMESPACE_ALL_INDEX_KEY;
+      } catch {
+        break;
+      }
     }
-    collectKnownPersistedItems(unionItems);
-    if (localFallbackIndexMutationSeq !== seqBefore + 1) {
+    const sizeBeforePostScan = unionItems.size;
+    collectAndRepairKnownPersistedItems(unionItems);
+    if (localFallbackIndexMutationSeq !== seqBefore + 1 || unionItems.size !== sizeBeforePostScan) {
       continue;
     }
-    const postRaw = safeStorageGetItem(storage, PLAN_SLOT_INDEX_KEY);
+    const postRaw = safeStorageGetItem(storage, activeIndexKey);
     const postSet = new Set(parseFallbackIndexArray(postRaw));
     for (const p of postSet) {
       unionItems.add(p);
