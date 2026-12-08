@@ -33,6 +33,7 @@ export const DONE_SLOT_BY_REF_KEY_PREFIX = 'takehome_done_ref_key_v1:';
 const DONE_IN_NAMESPACE_META_PREFIX = 'takehome_done_plan_v6:__';
 const DONE_IN_NAMESPACE_REF_KEY_PREFIX = 'takehome_done_plan_v6:__ref__::';
 const DONE_IN_NAMESPACE_IDX_SLOT_PREFIX = 'takehome_done_plan_v6:__idx__::';
+const DONE_IN_NAMESPACE_QTRIE_PREFIX = 'takehome_done_plan_v6:__qtrie__:';
 const FALLBACK_INDEX_SLOT_KEY_PREFIX = 'takehome_plan_v5_idx_slot_v1:';
 const AMB_LOCK_X_KEY_PREFIX = 'takehome_amb_lock_x_v1:';
 const AMB_LOCK_Y_KEY_PREFIX = 'takehome_amb_lock_y_v1:';
@@ -1298,7 +1299,23 @@ function getLegacyR33AmbItemKeysForRef(
     ourKeys.size === curLen &&
     cached.expectedLength === curLen
   ) {
-    return cached.keysByRef.get(probeReference) ?? [];
+    // Verify our tracked keys still exist so an equal-length delete(ourKey) + set(legacyAmbItem)
+    // substitution can never masquerade as an unchanged key set! (Skip cross-route `completed_flow_v1:`
+    // and `plan_v5:` keys to preserve strict single-slot read isolation across unrelated routes.)
+    let allOurKeysPresent = true;
+    const ownFlowKey = `${COMPLETED_FLOW_KEY_PREFIX}${probeReference}`;
+    for (const okKey of ourKeys) {
+      if (okKey.startsWith(COMPLETED_FLOW_KEY_PREFIX) && okKey !== ownFlowKey) continue;
+      if (okKey.startsWith(PLAN_SLOT_KEY_PREFIX) && !okKey.endsWith(`::${probeReference}`)) continue;
+      const checkRes = tryStorageGetItem(storage, okKey);
+      if (!checkRes.ok || checkRes.value === null) {
+        allOurKeysPresent = false;
+        break;
+      }
+    }
+    if (allOurKeysPresent) {
+      return cached.keysByRef.get(probeReference) ?? [];
+    }
   }
 
   const nextByRef = new Map<string, string[]>();
@@ -1337,6 +1354,11 @@ function getLegacyR33AmbItemKeysForRef(
     const knownOurSet = ADAPTER_OUR_WRITTEN_KEYS.get(storage) ?? new Set<string>();
     if (!ADAPTER_OUR_WRITTEN_KEYS.has(storage)) {
       ADAPTER_OUR_WRITTEN_KEYS.set(storage, knownOurSet);
+    }
+    for (const trackedKey of Array.from(knownOurSet)) {
+      if (!seenAll.has(trackedKey)) {
+        knownOurSet.delete(trackedKey);
+      }
     }
     const foreignKeys: string[] = [];
     for (const k of seenAll) {
@@ -1432,6 +1454,7 @@ function inspectPersistedAmbSlots(
 interface SameThreadAmbLockState {
   acquired: boolean;
   unlockedSingleWriterQuotaFallback: boolean;
+  nestedCommittedFacts: AmbiguousFact[];
 }
 
 function getSameThreadAmbLockMap(): Map<string, SameThreadAmbLockState> {
@@ -1468,7 +1491,6 @@ function isQuotaExceededStorageError(err: unknown): boolean {
   const maybeErr = err as { name?: unknown; message?: unknown; code?: unknown };
   const name = typeof maybeErr.name === 'string' ? maybeErr.name : '';
   const message = typeof maybeErr.message === 'string' ? maybeErr.message : '';
-  if (/security/i.test(name)) return false;
   if (
     name === 'QuotaExceededError' ||
     name === 'NS_ERROR_DOM_QUOTA_REACHED' ||
@@ -1477,7 +1499,10 @@ function isQuotaExceededStorageError(err: unknown): boolean {
   ) {
     return true;
   }
-  return /quota|NS_ERROR_DOM_QUOTA_REACHED/i.test(message);
+  if (name === '' || name === 'Error') {
+    return /^(QuotaExceededError|NS_ERROR_DOM_QUOTA_REACHED)\b/i.test(message.trim());
+  }
+  return false;
 }
 
 function generateUniqueAmbWriterId(): string {
@@ -1602,6 +1627,9 @@ function inspectLiveAmbLockPeers(
     } catch {
       sawUnreadable = true;
     }
+  } else {
+    // Non-enumerable `{ getItem, setItem }` adapters cannot prove absence of `takehome_amb_lock_b_v1:${ref}:*`!
+    sawUnreadable = true;
   }
   return sawUnreadable ? 'unreadable' : 'none_confirmed';
 }
@@ -1618,6 +1646,8 @@ interface CrossWorkerAmbLockContext {
   acquired: boolean;
   unlockedSingleWriterQuotaFallback: boolean;
   renewLease: () => void;
+  recordCommittedFact: (fact: AmbiguousFact) => void;
+  getEarliestCommittedFact: () => AmbiguousFact | null;
 }
 
 /**
@@ -1640,6 +1670,10 @@ function withCrossWorkerAmbLock<T>(
       acquired: outerState.acquired,
       unlockedSingleWriterQuotaFallback: outerState.unlockedSingleWriterQuotaFallback,
       renewLease: () => {},
+      recordCommittedFact: (fact) => {
+        outerState.nestedCommittedFacts.push(fact);
+      },
+      getEarliestCommittedFact: () => outerState.nestedCommittedFacts[0] ?? null,
     });
   }
 
@@ -1660,15 +1694,21 @@ function withCrossWorkerAmbLock<T>(
       inspectLiveAmbLockPeers(storage, probeReference, writerId) === 'none_confirmed' &&
       myBVerify.ok &&
       myBVerify.value === null;
-    sameThreadMap.set(probeReference, {
+    const fbState: SameThreadAmbLockState = {
       acquired: false,
       unlockedSingleWriterQuotaFallback: canSingleWriterQuotaFallback,
-    });
+      nestedCommittedFacts: [],
+    };
+    sameThreadMap.set(probeReference, fbState);
     try {
       return fn({
         acquired: false,
         unlockedSingleWriterQuotaFallback: canSingleWriterQuotaFallback,
         renewLease: () => {},
+        recordCommittedFact: (fact) => {
+          fbState.nestedCommittedFacts.push(fact);
+        },
+        getEarliestCommittedFact: () => fbState.nestedCommittedFacts[0] ?? null,
       });
     } finally {
       sameThreadMap.delete(probeReference);
@@ -1779,12 +1819,22 @@ function withCrossWorkerAmbLock<T>(
     }
   };
 
-  sameThreadMap.set(probeReference, {
+  const liveState: SameThreadAmbLockState = {
     acquired,
     unlockedSingleWriterQuotaFallback: false,
-  });
+    nestedCommittedFacts: [],
+  };
+  sameThreadMap.set(probeReference, liveState);
   try {
-    return fn({ acquired, unlockedSingleWriterQuotaFallback: false, renewLease });
+    return fn({
+      acquired,
+      unlockedSingleWriterQuotaFallback: false,
+      renewLease,
+      recordCommittedFact: (fact) => {
+        liveState.nestedCommittedFacts.push(fact);
+      },
+      getEarliestCommittedFact: () => liveState.nestedCommittedFacts[0] ?? null,
+    });
   } finally {
     sameThreadMap.delete(probeReference);
     // Always release `lockYKey` whenever we still own it (including when we wrote `lockYKey` and timed out waiting for `peerB`)!
@@ -2572,6 +2622,7 @@ function tryCommitAmbiguousFact(
             return { earlyReturn: { won: false, fact: null } };
           }
           authoritativeFact = reAdj.status === 'ambiguous_wins' ? reAdj.fact : abortedToExisting;
+          lockCtx.recordCommittedFact(authoritativeFact);
           ambDurable = true;
           return {};
         }
@@ -2599,7 +2650,9 @@ function tryCommitAmbiguousFact(
             getSameThreadAmbWriteEpoch(probeReference) !== epochBeforeFinalCheck;
           if ((finalPreSetAmb.ok && finalPreSetAmb.value !== null) || nestedCommittedDuringCheck) {
             const latestRead = nestedCommittedDuringCheck ? tryStorageGetItem(storage, ambKey) : finalPreSetAmb;
-            const finalExisting = latestRead.ok ? parsePersistedAmbiguousRaw(latestRead.value) : null;
+            const finalExisting =
+              (latestRead.ok ? parsePersistedAmbiguousRaw(latestRead.value) : null) ??
+              lockCtx.getEarliestCommittedFact();
             if (!finalExisting) {
               const reAdj = reAdjudicateUnreadableAmb();
               return {
@@ -2617,6 +2670,7 @@ function tryCommitAmbiguousFact(
               return { earlyReturn: { won: false, fact: null } };
             }
             authoritativeFact = reAdj.status === 'ambiguous_wins' ? reAdj.fact : finalExisting;
+            lockCtx.recordCommittedFact(authoritativeFact);
             ambDurable = true;
           } else if (
             (finalPreSetAmb.ok && finalPreSetAmb.value === null) ||
@@ -2638,24 +2692,35 @@ function tryCommitAmbiguousFact(
             }
             const verifyAmb = tryStorageGetItem(storage, ambKey);
             const parsedPrimaryAfterSet = verifyAmb.ok ? parsePersistedAmbiguousRaw(verifyAmb.value) : null;
-            if ((primarySetOk || skippedBecauseNestedAlreadyCommitted) && parsedPrimaryAfterSet !== null) {
-              recordAmbSlotWitness(storage, probeReference, serializedToWrite);
+            const earliestNested = lockCtx.getEarliestCommittedFact();
+            if (
+              (primarySetOk || skippedBecauseNestedAlreadyCommitted) &&
+              (parsedPrimaryAfterSet !== null || earliestNested !== null)
+            ) {
+              const slotSeedSerialized =
+                earliestNested !== null ? JSON.stringify(earliestNested) : serializedToWrite;
+              recordAmbSlotWitness(storage, probeReference, slotSeedSerialized);
               const postWriteSlots = inspectPersistedAmbSlots(storage, probeReference, true);
-              if (postWriteSlots.earliestFact !== null) {
-                authoritativeFact = postWriteSlots.earliestFact;
-                ambDurable = true;
-                const canonicalStr = JSON.stringify(postWriteSlots.earliestFact);
-                if (verifyAmb.value !== canonicalStr) {
-                  try {
-                    setStorageItemTracked(storage, ambKey, canonicalStr);
-                  } catch {
-                    // Ignore quota error healing primary ambKey to slot 0
+              const winningFact =
+                postWriteSlots.earliestFact ?? earliestNested ?? parsedPrimaryAfterSet!;
+              const canonicalStr = JSON.stringify(winningFact);
+              let resolvedFact = winningFact;
+              if (verifyAmb.value !== canonicalStr) {
+                try {
+                  setStorageItemTracked(storage, ambKey, canonicalStr);
+                } catch {
+                  const afterHeal = tryStorageGetItem(storage, ambKey);
+                  const afterHealParsed = afterHeal.ok ? parsePersistedAmbiguousRaw(afterHeal.value) : null;
+                  if (postWriteSlots.earliestFact !== null) {
+                    resolvedFact = postWriteSlots.earliestFact;
+                  } else if (afterHealParsed !== null) {
+                    resolvedFact = afterHealParsed;
                   }
                 }
-              } else {
-                authoritativeFact = parsedPrimaryAfterSet;
-                ambDurable = true;
               }
+              authoritativeFact = resolvedFact;
+              lockCtx.recordCommittedFact(resolvedFact);
+              ambDurable = true;
             } else if (
               (!verifyAmb.ok && !canConfirmKeyAbsentWithoutGetItem(storage, ambKey)) ||
               (verifyAmb.ok && verifyAmb.value !== null)
@@ -2746,7 +2811,7 @@ function finalizeCompletionTerminalOrder(
 ): AmbiguousFact | null {
   const markerKey = `${FIRST_TERMINAL_KEY_PREFIX}${probeReference}`;
   const donePresence = inspectRawCompletionPresence(storage, probeReference, hintSlot, true);
-  const ambState = inspectAmbiguousState(storage, probeReference, hintSlot, donePresence);
+  const ambState = inspectAmbiguousState(storage, probeReference, hintSlot, donePresence, true);
 
   if (ambState.status === 'absent') {
     if (donePresence === 'present') {
@@ -3130,6 +3195,88 @@ function readLegacySlotCandidates(
   return { payable, tombstones };
 }
 
+const DONE_QTRIE_HEX_DEPTH = 24;
+
+function computeDoneReceiptTrieHex(suffix: string): string {
+  let v0 = 0x736f6d65;
+  let v1 = 0x646f7261;
+  let v2 = 0x6c796765;
+  let v3 = 0x74656462 ^ suffix.length;
+  const mix = () => {
+    v0 = (v0 + v1) | 0;
+    v1 = ((v1 << 13) | (v1 >>> 19)) ^ v0;
+    v0 = ((v0 << 16) | (v0 >>> 16)) | 0;
+    v2 = (v2 + v3) | 0;
+    v3 = ((v3 << 16) | (v3 >>> 16)) ^ v2;
+    v0 = (v0 + v3) | 0;
+    v3 = ((v3 << 21) | (v3 >>> 11)) ^ v0;
+    v2 = (v2 + v1) | 0;
+    v1 = ((v1 << 17) | (v1 >>> 15)) ^ v2;
+    v2 = ((v2 << 16) | (v2 >>> 16)) | 0;
+  };
+  for (let i = 0; i < suffix.length; i += 1) {
+    const m = Math.imul(suffix.charCodeAt(i) + 1, 0x9e3779b1);
+    v3 ^= m;
+    mix();
+    mix();
+    v0 ^= m;
+  }
+  v2 ^= 0xff;
+  for (let r = 0; r < 4; r += 1) {
+    mix();
+  }
+  const h0 = ((v0 ^ v1) >>> 0).toString(16).padStart(8, '0');
+  const h1 = ((v1 ^ v2) >>> 0).toString(16).padStart(8, '0');
+  const h2 = ((v2 ^ v3) >>> 0).toString(16).padStart(8, '0');
+  return `${h0}${h1}${h2}`;
+}
+
+function persistDoneInNamespaceQuaternaryTrie(storage: StorageLike, itemKey: string): void {
+  if (!itemKey.startsWith(DONE_PLAN_SLOT_KEY_PREFIX) || isInternalDoneMetaKey(itemKey)) return;
+  const suffix = itemKey.slice(DONE_PLAN_SLOT_KEY_PREFIX.length);
+  if (!suffix) return;
+  const hexPath = computeDoneReceiptTrieHex(suffix);
+  try {
+    setStorageItemTracked(storage, `${DONE_IN_NAMESPACE_QTRIE_PREFIX}L:${hexPath}`, itemKey);
+  } catch {
+    return;
+  }
+  for (let d = 1; d < DONE_QTRIE_HEX_DEPTH; d += 1) {
+    const branchKey = `${DONE_IN_NAMESPACE_QTRIE_PREFIX}B:${hexPath.slice(0, d)}`;
+    if (safeStorageGetItem(storage, branchKey) === '1') continue;
+    try {
+      setStorageItemTracked(storage, branchKey, '1');
+    } catch {
+      return;
+    }
+  }
+}
+
+function walkDoneInNamespaceQuaternaryTrie(storage: StorageLike): string[] {
+  const found: string[] = [];
+  const stack: string[] = [''];
+  while (stack.length > 0) {
+    const cur = stack.pop()!;
+    if (cur.length === DONE_QTRIE_HEX_DEPTH - 1) {
+      for (let i = 15; i >= 0; i -= 1) {
+        const leafPath = `${cur}${HEX_DIGITS[i]}`;
+        const leafVal = safeStorageGetItem(storage, `${DONE_IN_NAMESPACE_QTRIE_PREFIX}L:${leafPath}`);
+        if (leafVal && leafVal.startsWith(DONE_PLAN_SLOT_KEY_PREFIX) && !isInternalDoneMetaKey(leafVal)) {
+          found.push(leafVal);
+        }
+      }
+      continue;
+    }
+    for (let i = 15; i >= 0; i -= 1) {
+      const next = `${cur}${HEX_DIGITS[i]}`;
+      if (safeStorageGetItem(storage, `${DONE_IN_NAMESPACE_QTRIE_PREFIX}B:${next}`) === '1') {
+        stack.push(next);
+      }
+    }
+  }
+  return found;
+}
+
 function normalizeFallbackIndexEntry(entry: string): string {
   const hasKnownPrefix =
     entry.startsWith(DRAFT_PLAN_SLOT_KEY_PREFIX) ||
@@ -3153,17 +3300,26 @@ function collectSlotItemKeysForFullScan(storage: StorageLike, probeReference?: s
     }
   }
 
+  let enumComplete = false;
   try {
     if (typeof storage.key === 'function') {
       const len = storage.length;
       if (typeof len === 'number' && Number.isInteger(len) && len >= 0) {
+        const seenAll = new Set<string>();
+        let sawInvalid = false;
         for (let i = 0; i < len; i += 1) {
           const k = storage.key(i);
-          if (typeof k !== 'string' || k.length === 0) continue;
+          if (typeof k !== 'string' || k.length === 0) {
+            sawInvalid = true;
+            continue;
+          }
+          seenAll.add(k);
           if (isInternalDoneMetaKey(k)) {
-            const targetKey = safeStorageGetItem(storage, k);
-            if (targetKey && targetKey.length > 0 && !isInternalDoneMetaKey(targetKey)) {
-              keys.add(normalizeFallbackIndexEntry(targetKey));
+            if (!k.startsWith(`${DONE_IN_NAMESPACE_QTRIE_PREFIX}B:`)) {
+              const targetKey = safeStorageGetItem(storage, k);
+              if (targetKey && targetKey.startsWith(DONE_PLAN_SLOT_KEY_PREFIX) && !isInternalDoneMetaKey(targetKey)) {
+                keys.add(targetKey);
+              }
             }
           } else if (
             k.startsWith(DRAFT_PLAN_SLOT_KEY_PREFIX) ||
@@ -3186,10 +3342,17 @@ function collectSlotItemKeysForFullScan(storage: StorageLike, probeReference?: s
             }
           }
         }
+        enumComplete = !sawInvalid && seenAll.size === len && storage.length === len;
       }
     }
   } catch {
-    // Isolate storage enumeration errors
+    enumComplete = false;
+  }
+
+  if (!enumComplete) {
+    for (const trieDoneKey of walkDoneInNamespaceQuaternaryTrie(storage)) {
+      keys.add(trieDoneKey);
+    }
   }
 
   for (let s = 0; s < DONE_IN_NAMESPACE_IDX_SLOT_COUNT; s += 1) {
@@ -4099,8 +4262,8 @@ function registerItemInFallbackIndex(storage: StorageLike, itemKey: string): voi
   }
   RECENT_REGISTERED_FALLBACK_KEYS.add(itemKey);
 
-  // 1. Independent per-receipt O(1) lookup keys & open-addressed slot witnesses (including inside
-  //    `takehome_done_plan_v6:__*` so adapters allowing only `done_plan_v6` + shared index still retain every receipt!)
+  // 1. Independent per-receipt O(1) lookup keys, collision-free reversible quaternary trie, & slot witnesses
+  //    inside `takehome_done_plan_v6:__*` so adapters allowing only `done_plan_v6` + shared index retain 100% of receipts!
   if (itemKey.startsWith(DONE_PLAN_SLOT_KEY_PREFIX) && !isInternalDoneMetaKey(itemKey)) {
     const lastSep = itemKey.lastIndexOf('::');
     if (lastSep > 0) {
@@ -4139,6 +4302,7 @@ function registerItemInFallbackIndex(storage: StorageLike, itemKey: string): voi
         }
       }
     }
+    persistDoneInNamespaceQuaternaryTrie(storage, itemKey);
   }
 
   for (let s = 0; s < FALLBACK_INDEX_SLOT_COUNT; s += 1) {
@@ -4169,6 +4333,11 @@ function registerItemInFallbackIndex(storage: StorageLike, itemKey: string): voi
     for (const recentKey of RECENT_REGISTERED_FALLBACK_KEYS) {
       if (!target.has(recentKey) && readSinglePlanItem(storage, recentKey) !== null) {
         target.add(recentKey);
+      }
+    }
+    for (const trieDoneKey of walkDoneInNamespaceQuaternaryTrie(storage)) {
+      if (readSinglePlanItem(storage, trieDoneKey) !== null) {
+        target.add(trieDoneKey);
       }
     }
     for (let s = 0; s < DONE_IN_NAMESPACE_IDX_SLOT_COUNT; s += 1) {
@@ -4789,7 +4958,13 @@ export function savePlanToStorage(
       };
     }
 
-    let existingAmbState = inspectAmbiguousState(storage, cleanIncoming.probeReference, slotHint);
+    let existingAmbState = inspectAmbiguousState(
+      storage,
+      cleanIncoming.probeReference,
+      slotHint,
+      undefined,
+      Boolean(cleanIncoming.remainderCompletedAt),
+    );
     if (winningCommittedAmbFact && SYNTHESIZED_UNREADABLE_AMB_FACTS.has(winningCommittedAmbFact)) {
       if (
         existingAmbState.status === 'absent' &&

@@ -6345,6 +6345,363 @@ describe('TakeHome R4 regression suite — plan storage, quote matching, shared 
           buildDonePlanSlotKey('okex_usdc_eur', '500000000', strictRefB),
         ]),
       );
+
+      // 22a. R37 High #1: (i) `InvalidStateError('Lock quota was not checked')` (non-quota DOMException mentioning
+      // the word "quota") AND (ii) non-enumerable `{ getItem, setItem }` adapter with a live peer `lockB` throwing
+      // `QuotaExceededError` on first lock write MUST BOTH refuse `unlockedSingleWriterQuotaFallback`!
+      const invErrRef = '5ZWj7a1f8tWkjBESHKgrLmXshuXxqeY9SYcfbshpAqQC';
+      const invErrMap = new Map<string, string>();
+      const invErrStorage = useMapAdapter(invErrMap);
+      const origInvSet = invErrStorage.setItem;
+      invErrStorage.setItem = (key, value) => {
+        if (key.startsWith(`takehome_amb_lock_b_v1:${invErrRef}:`)) {
+          throw new DOMException('Lock quota was not checked', 'InvalidStateError');
+        }
+        origInvSet(key, value);
+      };
+      const invErrRes = savePlanToStorage(
+        invErrStorage,
+        applyOnChainProbeResult(
+          { ...basePlan, probeReference: invErrRef, swapCompleted: true },
+          {
+            status: 'AMBIGUOUS',
+            signature: null,
+            slot: null,
+            checkedAt: '2026-12-07T11:04:00.000Z',
+            detail: 'InvalidStateError mentioning quota must not fall back',
+          },
+        ),
+      );
+      expect(isTemporaryUnreadableAmbiguousLock(invErrRes)).toBe(true);
+      expect(invErrMap.has(`takehome_fact_ambiguous_v1:${invErrRef}`)).toBe(false);
+
+      const nonEnumPeerRef = '5ZWj7a1f8tWkjBESHKgrLmXshuXxqeY9SYcfbshpAqQD';
+      const nonEnumPeerMap = new Map<string, string>([
+        [`takehome_amb_lock_b_v1:${nonEnumPeerRef}:peer`, `peer|${Date.now()}`],
+      ]);
+      const nonEnumPeerStorage: StorageLike = {
+        getItem: (key) => nonEnumPeerMap.get(key) ?? null,
+        setItem: (key, value) => {
+          if (key.startsWith(`takehome_amb_lock_b_v1:${nonEnumPeerRef}:`)) {
+            throw new DOMException('Lock key quota', 'QuotaExceededError');
+          }
+          nonEnumPeerMap.set(key, value);
+        },
+      };
+      const nonEnumPeerRes = savePlanToStorage(
+        nonEnumPeerStorage,
+        applyOnChainProbeResult(
+          { ...basePlan, probeReference: nonEnumPeerRef, swapCompleted: true },
+          {
+            status: 'AMBIGUOUS',
+            signature: null,
+            slot: null,
+            checkedAt: '2026-12-07T11:04:00.000Z',
+            detail: 'Non-enumerable live peer lockB must block fallback',
+          },
+        ),
+      );
+      expect(isTemporaryUnreadableAmbiguousLock(nonEnumPeerRes)).toBe(true);
+      expect(nonEnumPeerMap.has(`takehome_fact_ambiguous_v1:${nonEnumPeerRef}`)).toBe(false);
+
+      // 22b. R37 High #2: Synchronous re-entry triggered INSIDE `storage.setItem(ambKey)` (while `amb_slot:0`
+      // fails quota) MUST converge nested return, outer return, and persisted `ambKey` on whichever call
+      // durably committed first — covering BOTH pre-write hooks (nested commits first, outer heals `ambKey`)
+      // AND post-write hooks (outer commits first, nested observes outer)!
+      const inFlightReentRef = '5ZWj7a1f8tWkjBESHKgrLmXshuXxqeY9SYcfbshpAqQE';
+      const inFlightAmbKey = `takehome_fact_ambiguous_v1:${inFlightReentRef}`;
+      const inFlightMap = new Map<string, string>();
+      const inFlightStorage = useMapAdapter(inFlightMap);
+      const origIfSet = inFlightStorage.setItem;
+      let firedInFlightNested = false;
+      let nestedReturnedDetail: string | null = null;
+      inFlightStorage.setItem = (key, value) => {
+        if (key === `takehome_fact_amb_slot_v1:${inFlightReentRef}:0`) {
+          throw new DOMException('No spare slot bytes', 'QuotaExceededError');
+        }
+        if (key === inFlightAmbKey && !firedInFlightNested) {
+          firedInFlightNested = true;
+          nestedReturnedDetail = savePlanToStorage(
+            inFlightStorage,
+            applyOnChainProbeResult(
+              { ...basePlan, probeReference: inFlightReentRef, swapCompleted: true },
+              {
+                status: 'AMBIGUOUS',
+                signature: null,
+                slot: null,
+                checkedAt: '2026-12-07T11:06:00.000Z',
+                detail: 'nested reentrant writer',
+              },
+            ),
+          ).probeDetail;
+        }
+        origIfSet(key, value);
+      };
+      const outerInFlightRes = savePlanToStorage(
+        inFlightStorage,
+        applyOnChainProbeResult(
+          { ...basePlan, probeReference: inFlightReentRef, swapCompleted: true },
+          {
+            status: 'AMBIGUOUS',
+            signature: null,
+            slot: null,
+            checkedAt: '2026-12-07T11:02:00.000Z',
+            detail: 'outer in-flight first writer',
+          },
+        ),
+      );
+      expect(firedInFlightNested).toBe(true);
+      expect(nestedReturnedDetail).toBe('nested reentrant writer');
+      expect(outerInFlightRes.probeDetail).toBe('nested reentrant writer');
+      expect((JSON.parse(inFlightMap.get(inFlightAmbKey)!) as { detail: string }).detail).toBe(
+        'nested reentrant writer',
+      );
+
+      const postWriteReentRef = '5ZWj7a1f8tWkjBESHKgrLmXshuXxqeY9SYcfbshpAqQG';
+      const postWriteAmbKey = `takehome_fact_ambiguous_v1:${postWriteReentRef}`;
+      const postWriteMap = new Map<string, string>();
+      const postWriteStorage = useMapAdapter(postWriteMap);
+      const origPwSet = postWriteStorage.setItem;
+      let firedPostWriteNested = false;
+      let postWriteNestedDetail: string | null = null;
+      postWriteStorage.setItem = (key, value) => {
+        if (key === `takehome_fact_amb_slot_v1:${postWriteReentRef}:0`) {
+          throw new DOMException('No spare slot bytes', 'QuotaExceededError');
+        }
+        origPwSet(key, value);
+        if (key === postWriteAmbKey && !firedPostWriteNested) {
+          firedPostWriteNested = true;
+          postWriteNestedDetail = savePlanToStorage(
+            postWriteStorage,
+            applyOnChainProbeResult(
+              { ...basePlan, probeReference: postWriteReentRef, swapCompleted: true },
+              {
+                status: 'AMBIGUOUS',
+                signature: null,
+                slot: null,
+                checkedAt: '2026-12-07T11:08:00.000Z',
+                detail: 'post-write nested second',
+              },
+            ),
+          ).probeDetail;
+        }
+      };
+      const outerPostWriteRes = savePlanToStorage(
+        postWriteStorage,
+        applyOnChainProbeResult(
+          { ...basePlan, probeReference: postWriteReentRef, swapCompleted: true },
+          {
+            status: 'AMBIGUOUS',
+            signature: null,
+            slot: null,
+            checkedAt: '2026-12-07T11:01:00.000Z',
+            detail: 'post-write outer first',
+          },
+        ),
+      );
+      expect(firedPostWriteNested).toBe(true);
+      expect(postWriteNestedDetail).toBe('post-write outer first');
+      expect(outerPostWriteRes.probeDetail).toBe('post-write outer first');
+      expect((JSON.parse(postWriteMap.get(postWriteAmbKey)!) as { detail: string }).detail).toBe(
+        'post-write outer first',
+      );
+
+      // 22c. R37 Medium #3: Equal-length replacement deleting an internal tracked key (`takehome_flow_born_v1:...`)
+      // and inserting a bare R33 `amb_item` (with ZERO prior foreign keys!) MUST immediately lock on the SAME adapter!
+      const eqOwnDelRef = '5ZWj7a1f8tWkjBESHKgrLmXshuXxqeY9SYcfbshpAqQF';
+      const eqOwnDelMap = new Map<string, string>();
+      const eqOwnDelStorage = useMapAdapter(eqOwnDelMap);
+      const eqOwnUnlocked = { ...donePlan, probeReference: eqOwnDelRef, remainderCompletedAt: null };
+      savePlanToStorage(eqOwnDelStorage, eqOwnUnlocked);
+      expect(loadPlanForSlot(eqOwnDelStorage, swapRoute.routeKey, '3000000000')?.probeStatus).toBe(
+        'CREDIT_USER_ATTESTED',
+      );
+      const removedOwnKey =
+        [...eqOwnDelMap.keys()].find((k) => k.startsWith('takehome_flow_born_v1:')) ??
+        [...eqOwnDelMap.keys()][0]!;
+      const sizeBeforeOwnSubst = eqOwnDelMap.size;
+      eqOwnDelMap.delete(removedOwnKey);
+      eqOwnDelMap.set(
+        `takehome_fact_amb_item_v1:${eqOwnDelRef}:00000001_deadbeef`,
+        JSON.stringify({
+          checkedAt: '2026-12-07T11:01:00.000Z',
+          detail: 'Equal-length replacement of own flow_born key',
+        }),
+      );
+      expect(eqOwnDelMap.size).toBe(sizeBeforeOwnSubst);
+      const cachedAfterOwnSubst = loadPlanForSlot(eqOwnDelStorage, swapRoute.routeKey, '3000000000');
+      expect(cachedAfterOwnSubst?.probeStatus).toBe('AMBIGUOUS');
+      expect(isRemainderUnlocked(cachedAfterOwnSubst!)).toBe(false);
+
+      // 22d. R37 Medium #4: Hash-colliding `__idx__` slot across two gated Workers (`hashSlot(keyA) === hashSlot(keyB)`)
+      // where B overwrites A's `__idx__` slot AND submits a stale `takehome_plan_v5_index` snapshot MUST still preserve
+      // BOTH receipts in `takehome_plan_v5_index`, `loadPlanForSlot`, and `loadCompletedFlowsFromStorage` via `__qtrie__`!
+      const hashSlot64 = (key: string): number => {
+        let h = 0;
+        for (let i = 0; i < key.length; i += 1) h = (h * 31 + key.charCodeAt(i)) >>> 0;
+        return h % 64;
+      };
+      const colRefA = '5ZWj7a1f8tWkjBESHKgrLmXshuXxqeY9SYcfbshpAqQA';
+      const colKeyA = buildDonePlanSlotKey(swapRoute.routeKey, '3000000000', colRefA);
+      const b58Alphabet = [...'123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz'];
+      let colRefB = '';
+      for (const c1 of b58Alphabet) {
+        for (const c2 of b58Alphabet) {
+          const cand = `${colRefA.slice(0, -2)}${c1}${c2}`;
+          if (
+            cand !== colRefA &&
+            hashSlot64(buildDonePlanSlotKey('okex_usdc_eur', '500000000', cand)) === hashSlot64(colKeyA)
+          ) {
+            colRefB = cand;
+            break;
+          }
+        }
+        if (colRefB) break;
+      }
+      expect(colRefB.length).toBe(colRefA.length);
+      const colKeyB = buildDonePlanSlotKey('okex_usdc_eur', '500000000', colRefB);
+      const colSab = new SharedArrayBuffer(512 * 1024);
+      const colCtrl = new Int32Array(colSab, 0, 12);
+      const colWorkerCode = `
+        import { workerData, parentPort } from 'node:worker_threads';
+        import { savePlanToStorage } from ${JSON.stringify(planStoragePath)};
+
+        const { sab, plan, role } = workerData;
+        const ctrl = new Int32Array(sab, 0, 12);
+        const bytes = new Uint8Array(sab, 48);
+        const enc = new TextEncoder();
+        const dec = new TextDecoder();
+        const indexKey = 'takehome_plan_v5_index';
+        let firstIndexWrite = true;
+        let firstSlotWrite = true;
+
+        function withSharedMap(fn) {
+          while (Atomics.compareExchange(ctrl, 0, 0, 1) !== 0) {
+            Atomics.wait(ctrl, 0, 1, 20);
+          }
+          try {
+            const data = ctrl[1] === 0 ? {} : JSON.parse(dec.decode(bytes.subarray(0, ctrl[1])));
+            return fn(data);
+          } finally {
+            Atomics.store(ctrl, 0, 0);
+            Atomics.notify(ctrl, 0);
+          }
+        }
+        function awaitGate(offset) {
+          if (Atomics.wait(ctrl, offset, 0, 8_000) === 'timed-out') {
+            throw new Error('Gate ' + offset + ' timed out');
+          }
+        }
+        function openGate(offset) {
+          Atomics.store(ctrl, offset, 1);
+          Atomics.notify(ctrl, offset);
+        }
+
+        const storage = {
+          getItem(key) {
+            return withSharedMap((data) => data[key] ?? null);
+          },
+          setItem(key, value) {
+            if (!key.startsWith('takehome_done_plan_v6:') && key !== indexKey) {
+              throw new DOMException('Only done receipt and shared index fit', 'QuotaExceededError');
+            }
+            const gatedSlotWrite = key.startsWith('takehome_done_plan_v6:__idx__::') && firstSlotWrite;
+            if (gatedSlotWrite) {
+              firstSlotWrite = false;
+              if (role === 'A') awaitGate(4);
+              if (role === 'B') {
+                openGate(4);
+                awaitGate(5);
+              }
+            }
+            if (key === indexKey && firstIndexWrite) {
+              firstIndexWrite = false;
+              if (role === 'A') {
+                openGate(5);
+                awaitGate(2);
+              }
+              if (role === 'B') {
+                openGate(2);
+                awaitGate(3);
+              }
+            }
+            withSharedMap((data) => {
+              data[key] = String(value);
+              const serialized = enc.encode(JSON.stringify(data));
+              bytes.set(serialized);
+              ctrl[1] = serialized.length;
+            });
+            if (gatedSlotWrite && role === 'A') openGate(5);
+          },
+          get length() {
+            return withSharedMap((data) => Object.keys(data).length);
+          },
+          key() {
+            throw new DOMException('Enumeration blocked', 'SecurityError');
+          },
+        };
+
+        savePlanToStorage(storage, plan);
+        if (role === 'A') openGate(3);
+        parentPort.postMessage({ ok: true });
+      `;
+
+      const runColWorker = (role: 'A' | 'B', plan: SafeCashoutPlan) =>
+        new Promise<void>((resolve, reject) => {
+          const w = new Worker(colWorkerCode, {
+            eval: true,
+            execArgv: ['--import', 'tsx'],
+            workerData: { sab: colSab, role, plan },
+          });
+          w.once('message', () => {
+            void w.terminate();
+            resolve();
+          });
+          w.once('error', (e) => {
+            void w.terminate();
+            reject(e);
+          });
+        });
+
+      await Promise.all([
+        runColWorker('A', {
+          ...donePlan,
+          probeReference: colRefA,
+          remainderCompletedAt: '2026-12-07T11:08:00.000Z',
+        }),
+        runColWorker('B', {
+          ...donePlan,
+          routeKey: 'okex_usdc_eur',
+          inputAmountAtomic: '500000000',
+          probeReference: colRefB,
+          remainderCompletedAt: '2026-12-07T11:09:00.000Z',
+        }),
+      ]);
+
+      const colFinalMap = JSON.parse(
+        new TextDecoder().decode(new Uint8Array(colSab, 48, colCtrl[1])),
+      ) as Record<string, string>;
+      const colFreshReader: StorageLike = {
+        getItem: (k) => colFinalMap[k] ?? null,
+        setItem: (k, v) => {
+          colFinalMap[k] = v;
+        },
+        get length() {
+          return Object.keys(colFinalMap).length;
+        },
+        key() {
+          throw new DOMException('Enumeration blocked', 'SecurityError');
+        },
+      };
+      expect(JSON.parse(colFinalMap['takehome_plan_v5_index']!)).toEqual(
+        expect.arrayContaining([colKeyA, colKeyB]),
+      );
+      expect(loadPlanForSlot(colFreshReader, swapRoute.routeKey, '3000000000')?.probeReference).toBe(
+        colRefA,
+      );
+      expect(Object.keys(loadCompletedFlowsFromStorage(colFreshReader))).toEqual(
+        expect.arrayContaining([colRefA, colRefB]),
+      );
     },
     25_000,
   );
