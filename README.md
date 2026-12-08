@@ -4,6 +4,10 @@
 
 Built for **CoinGecko × Superteam Long Tail — Consumer Apps with CoinGecko Data**.
 
+- **Live app (no wallet needed)**: [takehome-solana.vercel.app](https://takehome-solana.vercel.app) — click a *Quick Scenario*, then *Judge Walkthrough* in the 3-step guide.
+- **Demo video (1:50)**: [youtu.be/pHHs2syhsDg](https://youtu.be/pHHs2syhsDg)
+- **Solana Action (Blink)**: [takehome-solana.vercel.app/actions.json](https://takehome-solana.vercel.app/actions.json)
+
 - **Zero wallet required to start**: Compare 8 global fiat corridors (`EUR`, `TWD`, `GBP`, `USD`, `BRL`, `TRY`, `AUD`, `INR`) in seconds.
 - **Fail-closed safety quarantine**: Blocks exchanges with unsupported Solana SPL deposits (e.g., BitoPro USDC/TWD, MAX USDT/TWD), MiCA regional restrictions (e.g., Kraken EEA USDT), crossed orderbooks (e.g., CoinDCX `-800%` spread), and orderbook depth cliffs (e.g., WazirX `$0` / `$146` depth).
 - **Guided 3-step Safe Cashout**: Optional Jupiter swap → minimum-deposit-aware Solana Pay test deposit with on-chain finality verification → explicit exchange-balance credit confirmation gate → unlocked remainder transfer + bank withdrawal checklist.
