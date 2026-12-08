@@ -1032,4 +1032,60 @@ describe('TakeHomeApp + SafeCashoutStepper route-switch remount & tombstone regr
     expect(container.textContent).not.toContain('Ambiguous probe state locked fail-closed');
     expect(container.textContent).toContain('I See 1 USDC Credited in OKX');
   });
+
+  it('refreshes SafeCashoutStepper UI from temporary unreadable lock to persisted AMBIGUOUS detail on auto-save recovery', async () => {
+    const receipt = buildFixtureReceipt();
+    const okxRoute = receipt.rankedRoutes.find((r) => r.exchangeId === 'okex')!;
+    const verifiedFlowA = applyOnChainProbeResult(
+      {
+        ...createSafeCashoutPlan({
+          planId: 'plan-r34-amb-detail-refresh',
+          mode: 'real',
+          route: okxRoute,
+          inputAmount: 500,
+          swapAmountConfirmedByUser: true,
+          totalSellAmount: 500,
+          depositAddress: DEPOSIT_ADDR,
+          probeReference: PROBE_REF_A,
+          remainderReference: REM_REF_A,
+          nowIso: '2026-12-07T11:50:00.000Z',
+        }),
+        swapCompleted: true,
+      },
+      {
+        status: 'ONCHAIN_VERIFIED_AWAITING_CREDIT',
+        signature: 'SigR34AmbD111111111111111111111111111111111111111111111111111111111111111111111111111',
+        slot: 310_000_404,
+        detail: 'Verified probe before duplicate transfer',
+        checkedAt: '2026-12-07T11:51:00.000Z',
+      },
+    );
+    savePlanToStorage(window.localStorage, verifiedFlowA);
+    const targetAmbKey = `takehome_fact_ambiguous_v1:${PROBE_REF_A}`;
+    window.localStorage.setItem(
+      targetAmbKey,
+      JSON.stringify({
+        checkedAt: '2026-12-07T11:52:00.000Z',
+        detail: 'Persisted duplicate 1 USDC transfer detected on-chain.',
+      }),
+    );
+
+    const origGetItem = Storage.prototype.getItem;
+    let throwOnceOnRestore = true;
+    const getSpy = vi.spyOn(Storage.prototype, 'getItem').mockImplementation(function (this: Storage, k: string) {
+      if (throwOnceOnRestore && k === targetAmbKey) {
+        throwOnceOnRestore = false;
+        throw new Error('SecurityError: one-time ambKey failure during initial loadPlanForSlot');
+      }
+      return origGetItem.call(this, k);
+    });
+
+    await act(async () => {
+      root.render(React.createElement(TakeHomeApp, { initialReceipt: receipt }));
+    });
+    getSpy.mockRestore();
+
+    expect(container.textContent).not.toContain('Ambiguous probe state locked fail-closed');
+    expect(container.textContent).toContain('Persisted duplicate 1 USDC transfer detected on-chain.');
+  });
 });

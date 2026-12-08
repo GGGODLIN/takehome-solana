@@ -361,7 +361,10 @@ export function SafeCashoutStepper({
     }
     if (
       effective.remainderCompletedAt !== plan.remainderCompletedAt ||
-      effective.probeStatus !== plan.probeStatus
+      effective.probeStatus !== plan.probeStatus ||
+      effective.probeDetail !== plan.probeDetail ||
+      effective.probeCheckedAt !== plan.probeCheckedAt ||
+      isTemporaryUnreadableAmbiguousLock(effective) !== isTemporaryUnreadableAmbiguousLock(plan)
     ) {
       setPlan(effective);
     }

@@ -4715,5 +4715,228 @@ describe('TakeHome R4 regression suite — plan storage, quote matching, shared 
     expect(loadPlanForSlot(singleThrowAmbStorage, swapRoute.routeKey, '3000000000')?.probeDetail).toBe(
       'Persisted 11:00 ambiguous detail',
     );
+
+    // 18a. R33 High #1: Two isolated module instances (`vi.resetModules()`) sharing storage where Worker 2 (`11:06`)
+    // completes ALL pre-checks before Worker 1 (`11:02`) commits `ambKey` + `amb_slot:0` MUST BOTH return `11:02`!
+    const twoWorkerRef = '5ZWj7a1f8tWkjBESHKgrLmXshuXxqeY9SYcfbshpAqPE';
+    const twoWorkerAmbKey = `takehome_fact_ambiguous_v1:${twoWorkerRef}`;
+    const twoWorkerRaw: Record<string, string> = {};
+    const worker1DirectStorage: StorageLike = {
+      getItem: (k) => (k in twoWorkerRaw ? twoWorkerRaw[k]! : null),
+      setItem: (k, v) => {
+        twoWorkerRaw[k] = v;
+      },
+      get length() {
+        return Object.keys(twoWorkerRaw).length;
+      },
+      key: (i) => Object.keys(twoWorkerRaw)[i] ?? null,
+    };
+    vi.resetModules();
+    const worker1Mod = await import('../plan-storage');
+    vi.resetModules();
+    const worker2Mod = await import('../plan-storage');
+    let worker1CommittedInsidePreHook = false;
+    const worker1Results: Array<ReturnType<typeof savePlanToStorage>> = [];
+    const worker2InterleavedStorage: StorageLike = {
+      getItem: (k) => (k in twoWorkerRaw ? twoWorkerRaw[k]! : null),
+      setItem: (k, v) => {
+        // Worker 2 ALREADY finished all pre-checks and reached `setItem(ambKey)` — let Worker 1 commit FIRST!
+        if (!worker1CommittedInsidePreHook && k === twoWorkerAmbKey) {
+          worker1CommittedInsidePreHook = true;
+          worker1Results.push(
+            worker1Mod.savePlanToStorage(
+              worker1DirectStorage,
+              applyOnChainProbeResult(
+                { ...baseA, probeReference: twoWorkerRef, swapCompleted: true },
+                {
+                  status: 'AMBIGUOUS',
+                  signature: null,
+                  slot: null,
+                  detail: 'Worker 1 first committed 11:02 detail',
+                  checkedAt: '2026-12-07T11:02:00.000Z',
+                },
+              ),
+            ),
+          );
+        }
+        twoWorkerRaw[k] = v;
+      },
+      get length() {
+        return Object.keys(twoWorkerRaw).length;
+      },
+      key: (i) => Object.keys(twoWorkerRaw)[i] ?? null,
+    };
+    const worker2Result = worker2Mod.savePlanToStorage(
+      worker2InterleavedStorage,
+      applyOnChainProbeResult(
+        { ...baseA, probeReference: twoWorkerRef, swapCompleted: true },
+        {
+          status: 'AMBIGUOUS',
+          signature: null,
+          slot: null,
+          detail: 'Worker 2 second committed 11:06 detail',
+          checkedAt: '2026-12-07T11:06:00.000Z',
+        },
+      ),
+    );
+    expect(worker1CommittedInsidePreHook).toBe(true);
+    expect(worker1Results[0]?.probeCheckedAt).toBe('2026-12-07T11:02:00.000Z');
+    expect(worker1Results[0]?.probeDetail).toBe('Worker 1 first committed 11:02 detail');
+    expect(worker2Result.probeCheckedAt).toBe('2026-12-07T11:02:00.000Z');
+    expect(worker2Result.probeDetail).toBe('Worker 1 first committed 11:02 detail');
+    expect(worker1Mod.loadPlanForSlot(worker1DirectStorage, swapRoute.routeKey, '3000000000')?.probeDetail).toBe(
+      'Worker 1 first committed 11:02 detail',
+    );
+
+    // 18b. R33 Medium #2: Adapter whose `setItem(ambKey, v)` leaves a truncated prefix and throws MUST NOT write
+    // `amb_slot:0` or overwrite the truncated string in post-write healing!
+    const partialWriteRef = '5ZWj7a1f8tWkjBESHKgrLmXshuXxqeY9SYcfbshpAqPF';
+    const partialAmbKey = `takehome_fact_ambiguous_v1:${partialWriteRef}`;
+    const partialSlot0Key = `takehome_fact_amb_slot_v1:${partialWriteRef}:0`;
+    const partialRaw: Record<string, string> = {};
+    let partialWriteCalls = 0;
+    const partialWriteStorage: StorageLike = {
+      getItem: (k) => (k in partialRaw ? partialRaw[k]! : null),
+      setItem: (k, v) => {
+        if (k === partialAmbKey) {
+          partialWriteCalls += 1;
+          if (partialWriteCalls === 1) {
+            partialRaw[k] = v.slice(0, 38);
+            throw new Error('QuotaExceededError: partial write left truncated string');
+          }
+        }
+        partialRaw[k] = v;
+      },
+      get length() {
+        return Object.keys(partialRaw).length;
+      },
+      key: (i) => Object.keys(partialRaw)[i] ?? null,
+    };
+    savePlanToStorage(
+      partialWriteStorage,
+      applyOnChainProbeResult(
+        { ...baseA, probeReference: partialWriteRef, swapCompleted: true },
+        {
+          status: 'AMBIGUOUS',
+          signature: null,
+          slot: null,
+          detail: 'Partial write ambiguous test',
+          checkedAt: '2026-12-07T11:03:00.000Z',
+        },
+      ),
+    );
+    expect(partialWriteCalls).toBe(1);
+    expect(partialRaw[partialAmbKey]?.length).toBe(38);
+    expect(partialRaw[partialSlot0Key]).toBeUndefined();
+
+    // 18c. R33 Medium #3: Storage WITH `key()` method whose `length` getter throws AND whose ONLY completion record
+    // is tracked per-slot `done_plan_v6` MUST return `'11:08'` on ref-only `getCompletedFlowTimestamp(storage, ref)`!
+    const enumFailSlotOnlyRef = '5ZWj7a1f8tWkjBESHKgrLmXshuXxqeY9SYcfbshpAqPG';
+    const enumFailDoneKey = buildDonePlanSlotKey(swapRoute.routeKey, '3000000000', enumFailSlotOnlyRef);
+    const enumFailRaw: Record<string, string> = {};
+    let throwLengthGetter = false;
+    const enumFailSlotOnlyStorage: StorageLike = {
+      getItem: (k) => (k in enumFailRaw ? enumFailRaw[k]! : null),
+      setItem: (k, v) => {
+        if (k !== enumFailDoneKey) {
+          throw new Error('QuotaExceededError');
+        }
+        enumFailRaw[k] = v;
+      },
+      get length(): number {
+        if (throwLengthGetter) {
+          throw new Error('SecurityError: length getter blocked');
+        }
+        return Object.keys(enumFailRaw).length;
+      },
+      key: (i) => Object.keys(enumFailRaw)[i] ?? null,
+    };
+    savePlanToStorage(enumFailSlotOnlyStorage, { ...doneA, probeReference: enumFailSlotOnlyRef });
+    throwLengthGetter = true;
+    expect(getCompletedFlowTimestamp(enumFailSlotOnlyStorage, enumFailSlotOnlyRef)).toBe('2026-12-07T11:08:00.000Z');
+
+    // 18d. R33 Medium #4: Memory-only plan (draft write blocked by quota) temporarily locked by a transient `ambKey`
+    // read error MUST unwrap back to `ONCHAIN_VERIFIED_AWAITING_CREDIT` via `loadPlanForReference(..., fallbackPlan)`!
+    const memOnlyRef = '5ZWj7a1f8tWkjBESHKgrLmXshuXxqeY9SYcfbshpAqPH';
+    const memOnlyAmbKey = `takehome_fact_ambiguous_v1:${memOnlyRef}`;
+    let failMemOnlyAmbOnce = true;
+    const quotaBlockedDraftStorage: StorageLike = {
+      getItem: (k) => {
+        if (failMemOnlyAmbOnce && k === memOnlyAmbKey) {
+          failMemOnlyAmbOnce = false;
+          throw new Error('ReadError: transient ambKey error with no persisted draft');
+        }
+        return null;
+      },
+      setItem: () => {
+        throw new Error('QuotaExceededError');
+      },
+    };
+    const memPlan = { ...verifiedA, probeReference: memOnlyRef };
+    const tempLockedMem = loadPlanForReference(
+      quotaBlockedDraftStorage,
+      swapRoute.routeKey,
+      '3000000000',
+      memOnlyRef,
+      undefined,
+      memPlan,
+    );
+    expect(tempLockedMem?.probeStatus).toBe('AMBIGUOUS');
+    const recoveredRefLoad = loadPlanForReference(
+      quotaBlockedDraftStorage,
+      swapRoute.routeKey,
+      '3000000000',
+      memOnlyRef,
+      undefined,
+      tempLockedMem,
+    );
+    expect(recoveredRefLoad?.probeStatus).toBe('ONCHAIN_VERIFIED_AWAITING_CREDIT');
+
+    // 18e. R33 Medium #5: When `COMPLETED` (`11:08` + `COMPLETED` marker) beat a losing `ambKey` on disk, and `ambKey`
+    // throws temporarily during early `savePlanToStorage(..., ambPlan)` reads before recovering inside `tryCommitAmbiguousFact`,
+    // `savePlanToStorage` MUST re-adjudicate and return the completed `11:08` plan (matching immediate reload)!
+    const losingAmbRecoverRef = '5ZWj7a1f8tWkjBESHKgrLmXshuXxqeY9SYcfbshpAqPJ';
+    const losingAmbKey = `takehome_fact_ambiguous_v1:${losingAmbRecoverRef}`;
+    const losingAmbRaw: Record<string, string> = {
+      [`takehome_completed_flow_v1:${losingAmbRecoverRef}`]: '2026-12-07T11:08:00.000Z',
+      [`takehome_first_terminal_v1:${losingAmbRecoverRef}`]: 'COMPLETED',
+      [losingAmbKey]: JSON.stringify({
+        checkedAt: '2026-12-07T11:09:00.000Z',
+        detail: 'Losing ambiguous that lost to COMPLETED',
+      }),
+    };
+    let ambThrowCount18e = 0;
+    const losingAmbRecoverStorage: StorageLike = {
+      getItem: (k) => {
+        if (k === losingAmbKey && ambThrowCount18e < 2) {
+          // Throw on `priorCompletedAt` (#1) AND initial `tryCommitAmbiguousFact` read (#2), then recover!
+          ambThrowCount18e += 1;
+          throw new Error('ReadError: transient ambKey failure before recovery');
+        }
+        return k in losingAmbRaw ? losingAmbRaw[k]! : null;
+      },
+      setItem: (k, v) => {
+        losingAmbRaw[k] = v;
+      },
+      get length() {
+        return Object.keys(losingAmbRaw).length;
+      },
+      key: (i) => Object.keys(losingAmbRaw)[i] ?? null,
+    };
+    const reAdjudicatedSave = savePlanToStorage(
+      losingAmbRecoverStorage,
+      applyOnChainProbeResult(
+        { ...baseA, probeReference: losingAmbRecoverRef, swapCompleted: true },
+        {
+          status: 'AMBIGUOUS',
+          signature: null,
+          slot: null,
+          detail: 'Incoming ambiguous save during transient ambKey recovery',
+          checkedAt: '2026-12-07T11:12:00.000Z',
+        },
+      ),
+    );
+    expect(reAdjudicatedSave.probeStatus).toBe('CREDIT_USER_ATTESTED');
+    expect(reAdjudicatedSave.remainderCompletedAt).toBe('2026-12-07T11:08:00.000Z');
   });
 });
