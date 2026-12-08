@@ -17,6 +17,9 @@ export const ACTIONS_CORS_HEADERS: Record<string, string> = {
   'Cache-Control': 'no-store',
 };
 
+export const COINGECKO_API_URL = 'https://www.coingecko.com/en/api';
+export const COINGECKO_ATTRIBUTION_TEXT = `Powered by CoinGecko API (${COINGECKO_API_URL}).`;
+
 const STRICT_DECIMAL_RE = /^\d+(\.\d+)?$/;
 
 export const strictQuoteInputSchema = z

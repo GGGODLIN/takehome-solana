@@ -1,6 +1,6 @@
 # TakeHome — Solana-to-Bank Safe Cashout Companion
 
-> **Know exactly how much local cash lands in your bank before sending Solana USDC, USDT, or SOL — then cash out safely with a guided test deposit.**
+> **Estimate how much local cash lands in your bank before sending Solana USDC, USDT, or SOL — then cash out safely with a guided test deposit.**
 
 Built for **CoinGecko × Superteam Long Tail — Consumer Apps with CoinGecko Data**.
 
@@ -32,7 +32,7 @@ Built for **CoinGecko × Superteam Long Tail — Consumer Apps with CoinGecko Da
 TakeHome relies on CoinGecko's **per-exchange orderbook depth and spread telemetry** — data that simple spot prices cannot provide:
 
 1. **Per-Exchange Fiat Orderbooks & Depth (`GET /coins/{usd-coin,tether,solana}/tickers?exchange_ids=...&depth=true`)**:
-   - Batched into two curated venue lists (Global Tier-1 + Regional Fiat Off-Ramps) so high-pair venues never push regional `TWD`, `INR`, `TRY`, or `AUD` markets off page 1.
+   - Batched into two curated venue lists (Global Tier-1 + Regional Fiat Off-Ramps) so high-pair global venues do not crowd regional `TWD`, `INR`, `TRY`, or `AUD` markets out of the same response page. A venue CoinGecko does not return a ticker for is shown as quarantined (`MISSING_TICKER`), never silently dropped.
    - Extracts live `last`, `bid_ask_spread_percentage`, `cost_to_move_down_usd` (`-2%` orderbook depth), `is_stale`, and `is_anomaly`.
    - Applies strict fail-closed quarantine rules: negative spreads (`ANOMALY_NEGATIVE_SPREAD`), spreads above `5%` (`ANOMALY_EXTREME_SPREAD`), missing/`$0` depth (`DEPTH_UNKNOWN`), and sells exceeding `-2%` depth (`DEPTH_LIMIT_EXCEEDED`).
 2. **Multi-Fiat Reference Rates (`GET /simple/price?ids=usd-coin,tether,solana&vs_currencies=usd,eur,twd,gbp,brl,try,aud,inr`)**:
@@ -54,10 +54,10 @@ Market data powered by **[CoinGecko API](https://www.coingecko.com/en/api)**.
 2. **Solana Pay Protected Test Deposit & Remainder Unlock (`src/core/solana-pay.ts`, `src/core/safe-cashout.ts`, `src/server/solana-rpc.ts`)**:
    - Generates standards-compliant `solana:<recipient>?amount=...&spl-token=...&reference=...` URIs and local browser-rendered QR codes (your exchange deposit address is never sent to a third-party QR service).
    - Uses independent `reference` public keys for the test deposit and remainder.
-   - Verifies test deposits via `POST /api/verify-probe` (`getSignaturesForAddress` + `getTransaction` at `finalized` commitment), checking `meta.err === null`, exact `recipient`/ATA, exact `mint`, and exact atomic amount.
+   - Verifies test deposits via `POST /api/verify-probe` (candidate signatures from `getSignaturesForAddress`, then `getTransaction` at `finalized` commitment), checking `meta.err === null`, exact `recipient`/ATA, exact `mint`, and exact atomic amount.
    - **Two-Stage Safety Gate**: On-chain finality only reaches `ONCHAIN_VERIFIED_AWAITING_CREDIT`. The remainder stays locked until the user explicitly confirms the test deposit appears in their exchange's available balance (`CREDIT_USER_ATTESTED`). Changing the deposit address immediately invalidates prior confirmation.
 3. **Solana Actions (Blinks) (`src/app/actions.json/route.ts`, `src/app/api/actions/takehome/route.ts`)**:
-   - Spec-compliant v2.4.2 `/actions.json` and `/api/actions/takehome` endpoints with CORS headers (`X-Action-Version`, `X-Blockchain-Ids`, `Access-Control-Expose-Headers`) returning live CoinGecko-backed cashout summaries and strictly validated private `external-link` handoff (zero PII or personal deposit addresses in URLs).
+   - Spec-compliant v2.4.2 `/actions.json` and `/api/actions/takehome` endpoints with CORS headers (`X-Action-Version`, `X-Blockchain-Ids`, `Access-Control-Expose-Headers`) `/actions.json` maps the site root to the Action; `GET` returns a live CoinGecko-backed cashout summary, and `POST` returns a strictly validated `external-link` handoff into the full guided flow (zero PII or personal deposit addresses in URLs). A "Powered by CoinGecko API" linked action (`/api/actions/takehome/attribution`) keeps the data source clickable inside the Blink.
 4. **Optional Privacy-Preserving Balance Lookup (`POST /api/wallet-balances`)**:
    - Accepts a public Solana address strictly via POST body (never in GET query strings or logs) to auto-fill SOL/USDC/USDT balances from Solana RPC.
 

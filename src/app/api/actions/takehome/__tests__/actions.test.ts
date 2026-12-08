@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { GET as actionsJsonGet } from '@/app/actions.json/route';
 import { GET as actionsGet, POST as actionsPost } from '@/app/api/actions/takehome/route';
+import { POST as attributionPost } from '@/app/api/actions/takehome/attribution/route';
 
 describe('Solana Actions v2.4.2 routes — schema & PII protection', () => {
   it('exposes official v2.4.2 CORS headers and explicit root mapping on /actions.json', async () => {
@@ -75,5 +76,13 @@ describe('Solana Actions v2.4.2 routes — schema & PII protection', () => {
     const okBody = (await okRes.json()) as { type: string; externalLink: string };
     expect(okBody.type).toBe('external-link');
     expect(okBody.externalLink).toBe('https://takehome.example/?fiat=EUR&asset=USDC&amount=500');
+  });
+
+  it('attributes CoinGecko with a clickable linked action that resolves to the CoinGecko API page', async () => {
+    const attrRes = await attributionPost();
+    expect(attrRes.status).toBe(200);
+    expect(attrRes.headers.get('X-Action-Version')).toBe('2.4.2');
+    const attrBody = (await attrRes.json()) as { type: string; externalLink: string };
+    expect(attrBody).toEqual({ type: 'external-link', externalLink: 'https://www.coingecko.com/en/api' });
   });
 });

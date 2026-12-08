@@ -4,6 +4,7 @@ import { FIAT_CORRIDORS, getOffRampsForFiat } from '@/core/offramp-registry';
 import type { CashoutAsset, FiatCode } from '@/core/types';
 import {
   ACTIONS_CORS_HEADERS,
+  COINGECKO_ATTRIBUTION_TEXT,
   hasUnexpectedActionQueryParams,
   strictQuoteInputSchema,
 } from '@/server/actions-headers';
@@ -87,8 +88,8 @@ export async function GET(request: Request): Promise<NextResponse> {
 
   const description =
     best && best.breakdown
-      ? `${receipt.summary.headline} Indicative only — powered by live CoinGecko orderbook depth & spreads.`
-      : `No verified Solana off-ramp currently passes all safety checks for ${amountStr} ${asset} -> ${fiat}. Open TakeHome to inspect quarantined orderbook traps.`;
+      ? `${receipt.summary.headline} Indicative only. ${COINGECKO_ATTRIBUTION_TEXT}`
+      : `No verified Solana off-ramp currently passes all safety checks for ${amountStr} ${asset} -> ${fiat}. Open TakeHome to inspect quarantined orderbook traps. ${COINGECKO_ATTRIBUTION_TEXT}`;
 
   return NextResponse.json(
     {
@@ -144,6 +145,11 @@ export async function GET(request: Request): Promise<NextResponse> {
                 ],
               },
             ],
+          },
+          {
+            type: 'external-link',
+            label: 'Powered by CoinGecko API',
+            href: `${origin}/api/actions/takehome/attribution`,
           },
         ],
       },
