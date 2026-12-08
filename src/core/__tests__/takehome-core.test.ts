@@ -20,6 +20,7 @@ import {
   getOffRampById,
   getCompletedFlowTimestamp,
   isRemainderUnlocked,
+  isTemporaryUnreadableAmbiguousLock,
   isValidSolanaAddress,
   LEGACY_V3_MAP_KEY,
   loadCompletedFlowsFromStorage,
@@ -5354,4 +5355,581 @@ describe('TakeHome R4 regression suite — plan storage, quote matching, shared 
       'Quota-surviving R33 legacy amb_item without primary ambKey',
     );
   });
+
+  it(
+    'seals R36 cross-worker lock timeout & 1400ms contention, unpersisted AMBIGUOUS draft guard, R33 amb_item-only upgrade, and concurrent fallback index writes',
+    async () => {
+      const market = makeMarket([
+        makeTicker({
+          exchangeId: 'okex',
+          exchangeName: 'OKX',
+          coinId: 'usd-coin',
+          base: 'USDC',
+          target: 'EUR',
+          last: 0.925,
+          bidAskSpreadPct: 0.04,
+          costToMoveDownUsd: 500_000,
+        }),
+      ]);
+      const jupiterQuote: JupiterSwapQuote = {
+        inputAsset: 'SOL',
+        outputAsset: 'USDC',
+        inputMint: CASHOUT_ASSETS.SOL.mint,
+        outputMint: CASHOUT_ASSETS.USDC.mint,
+        inAmountAtomic: '3000000000',
+        outAmountAtomic: '300000000',
+        otherAmountThresholdAtomic: '298500000',
+        priceImpactPct: 0.01,
+        slippageBps: 50,
+        contextSlot: 310_000_000,
+        fetchedAt: '2026-12-07T11:00:00.000Z',
+        source: 'live-jupiter',
+      };
+      const receipt = evaluateCashoutRoutes({
+        fiat: 'EUR',
+        inputAsset: 'SOL',
+        inputAmount: 3,
+        userRegion: 'EEA',
+        market,
+        swapQuotes: [jupiterQuote],
+        nowIso: '2026-12-07T11:00:00.000Z',
+      });
+      const swapRoute = receipt.rankedRoutes[0]!;
+      const slotKey = buildPlanStorageKey(swapRoute.routeKey, '3000000000');
+      const basePlan = createSafeCashoutPlan({
+        planId: 'plan-r36-base',
+        mode: 'real',
+        route: swapRoute,
+        inputAmount: 3,
+        swapAmountConfirmedByUser: true,
+        totalSellAmount: 300,
+        depositAddress: DEPOSIT_ADDR,
+        probeReference: PROBE_REF,
+        remainderReference: REM_REF,
+        nowIso: '2026-12-07T11:00:00.000Z',
+      });
+      const donePlan = markRemainderCompleted(
+        attestExchangeCreditReceived(
+          applyOnChainProbeResult(
+            { ...basePlan, swapCompleted: true },
+            {
+              status: 'ONCHAIN_VERIFIED_AWAITING_CREDIT',
+              signature:
+                'SigR36Base1111111111111111111111111111111111111111111111111111111111111111111111111111',
+              slot: 310_000_900,
+              detail: 'Verified single probe transfer',
+              checkedAt: '2026-12-07T11:05:00.000Z',
+            },
+          ),
+          '2026-12-07T11:06:00.000Z',
+        ),
+        null,
+        '2026-12-07T11:08:00.000Z',
+      );
+
+      // 20a. R35 High #1 & Verifier 2b:
+      // (i) 1,400 ms real two-Worker contention (< 2,500 ms wait budget): Worker 2 waits until Worker 1 releases
+      //     the lock, `primaryWrites === 1`, `slot1 === undefined`, and BOTH workers return Worker 1's detail!
+      // (ii) 2,750 ms real two-Worker contention (> 2,500 ms wait budget while 10s lease is still live): Worker 2
+      //      times out (`acquired === false`), NEVER enters the write path (`primaryWrites === 1`, `slot1 === undefined`,
+      //      `slot0` remains Worker 1's detail!), and returns a temporary fail-closed lock!
+      const planStoragePath = fileURLToPath(new URL('../plan-storage.ts', import.meta.url));
+      const runTwoWorkerContentionProbe = async (ref: string, holdMs: number) => {
+        const sab = new SharedArrayBuffer(256 * 1024);
+        // ctrl: [0]=spinlock, [1]=byteLen, [2]=w1EnteredSetAmb, [3]=primaryWrites
+        const ctrl = new Int32Array(sab, 0, 8);
+        const workerCode = `
+          import { workerData, parentPort } from 'node:worker_threads';
+          import { isTemporaryUnreadableAmbiguousLock, savePlanToStorage } from ${JSON.stringify(planStoragePath)};
+
+          const { sab, planToSave, role, holdMs } = workerData;
+          const ctrl = new Int32Array(sab, 0, 8);
+          const dataBytes = new Uint8Array(sab, 32);
+          const enc = new TextEncoder();
+          const dec = new TextDecoder();
+
+          function withSpin(fn) {
+            while (Atomics.compareExchange(ctrl, 0, 0, 1) !== 0) {}
+            try {
+              return fn();
+            } finally {
+              Atomics.store(ctrl, 0, 0);
+            }
+          }
+          function readMap() {
+            const len = ctrl[1];
+            if (len === 0) return {};
+            return JSON.parse(dec.decode(dataBytes.slice(0, len)));
+          }
+          function writeMap(obj) {
+            const bytes = enc.encode(JSON.stringify(obj));
+            dataBytes.set(bytes, 0);
+            ctrl[1] = bytes.byteLength;
+          }
+
+          const sharedStorage = {
+            getItem(k) {
+              return withSpin(() => {
+                const m = readMap();
+                return Object.prototype.hasOwnProperty.call(m, k) ? m[k] : null;
+              });
+            },
+            setItem(k, v) {
+              if (k.startsWith('takehome_fact_ambiguous_v1:')) {
+                Atomics.add(ctrl, 3, 1);
+                if (role === 1 && holdMs > 0) {
+                  // Signal Worker 2 to begin contending WHILE Worker 1 holds the lock mid-write!
+                  Atomics.store(ctrl, 2, 1);
+                  Atomics.notify(ctrl, 2);
+                  const end = Date.now() + holdMs;
+                  while (Date.now() < end) {}
+                }
+              }
+              withSpin(() => {
+                const m = readMap();
+                m[k] = String(v);
+                writeMap(m);
+              });
+            },
+            get length() {
+              return withSpin(() => Object.keys(readMap()).length);
+            },
+            key(i) {
+              return withSpin(() => Object.keys(readMap())[i] ?? null);
+            },
+          };
+
+          if (role === 2) {
+            while (Atomics.load(ctrl, 2) === 0) {
+              Atomics.wait(ctrl, 2, 0, 50);
+            }
+          }
+          const saved = savePlanToStorage(sharedStorage, planToSave);
+          parentPort.postMessage({
+            probeStatus: saved.probeStatus,
+            probeCheckedAt: saved.probeCheckedAt,
+            probeDetail: saved.probeDetail,
+            isTemporary: isTemporaryUnreadableAmbiguousLock(saved),
+          });
+        `;
+
+        const launch = (role: 1 | 2, detail: string, checkedAt: string) =>
+          new Promise<{
+            probeStatus: string;
+            probeCheckedAt: string | null;
+            probeDetail: string | null;
+            isTemporary: boolean;
+          }>((resolve, reject) => {
+            const planToSave = applyOnChainProbeResult(
+              { ...basePlan, probeReference: ref, swapCompleted: true },
+              { status: 'AMBIGUOUS', signature: null, slot: null, detail, checkedAt },
+            );
+            const w = new Worker(workerCode, {
+              eval: true,
+              execArgv: ['--import', 'tsx'],
+              workerData: { sab, planToSave, role, holdMs },
+            });
+            w.once('message', (msg) => {
+              void w.terminate();
+              resolve(msg);
+            });
+            w.once('error', (err) => {
+              void w.terminate();
+              reject(err);
+            });
+          });
+
+        const [w1, w2] = await Promise.all([
+          launch(1, 'Worker-1 authoritative first detail', '2026-12-07T11:02:00.000Z'),
+          launch(2, 'Worker-2 contending second detail', '2026-12-07T11:06:00.000Z'),
+        ]);
+        const finalMap = JSON.parse(
+          new TextDecoder().decode(new Uint8Array(sab, 32, ctrl[1])),
+        ) as Record<string, string>;
+        return { w1, w2, primaryWrites: Atomics.load(ctrl, 3), finalMap };
+      };
+
+      const probe1400 = await runTwoWorkerContentionProbe(
+        '5ZWj7a1f8tWkjBESHKgrLmXshuXxqeY9SYcfbshpAqPT',
+        1_400,
+      );
+      expect(probe1400.primaryWrites).toBe(1);
+      expect(
+        probe1400.finalMap['takehome_fact_amb_slot_v1:5ZWj7a1f8tWkjBESHKgrLmXshuXxqeY9SYcfbshpAqPT:1'],
+      ).toBeUndefined();
+      expect(probe1400.w1.probeDetail).toBe('Worker-1 authoritative first detail');
+      expect(probe1400.w2.probeDetail).toBe('Worker-1 authoritative first detail');
+      expect(probe1400.w1.probeCheckedAt).toBe('2026-12-07T11:02:00.000Z');
+      expect(probe1400.w2.probeCheckedAt).toBe('2026-12-07T11:02:00.000Z');
+      expect(probe1400.w2.isTemporary).toBe(false);
+
+      const probe2750 = await runTwoWorkerContentionProbe(
+        '5ZWj7a1f8tWkjBESHKgrLmXshuXxqeY9SYcfbshpAqPU',
+        2_750,
+      );
+      expect(probe2750.primaryWrites).toBe(1);
+      expect(
+        probe2750.finalMap['takehome_fact_amb_slot_v1:5ZWj7a1f8tWkjBESHKgrLmXshuXxqeY9SYcfbshpAqPU:1'],
+      ).toBeUndefined();
+      expect(
+        JSON.parse(
+          probe2750.finalMap['takehome_fact_amb_slot_v1:5ZWj7a1f8tWkjBESHKgrLmXshuXxqeY9SYcfbshpAqPU:0']!,
+        ).detail,
+      ).toBe('Worker-1 authoritative first detail');
+      expect(
+        JSON.parse(
+          probe2750.finalMap['takehome_fact_ambiguous_v1:5ZWj7a1f8tWkjBESHKgrLmXshuXxqeY9SYcfbshpAqPU']!,
+        ).detail,
+      ).toBe('Worker-1 authoritative first detail');
+      expect(probe2750.w1.probeDetail).toBe('Worker-1 authoritative first detail');
+      expect(probe2750.w2.probeStatus).toBe('AMBIGUOUS');
+      expect(probe2750.w2.isTemporary).toBe(true);
+
+      // 20a(iii): Mid-handshake lock write throw while a live peer holds `lockY` MUST NOT enter critical section!
+      const hsFailRef = '5ZWj7a1f8tWkjBESHKgrLmXshuXxqeY9SYcfbshpAqPV';
+      const hsFailDraftKey = buildDraftPlanSlotKey(swapRoute.routeKey, '3000000000', hsFailRef);
+      const hsFailRaw: Record<string, string> = {
+        [`takehome_amb_lock_y_v1:${hsFailRef}`]: `live-peer-holder|${Date.now()}`,
+      };
+      const hsFailStorage: StorageLike = {
+        getItem: (k) => (k in hsFailRaw ? hsFailRaw[k]! : null),
+        setItem: (k, v) => {
+          if (k.startsWith('takehome_amb_lock_x_v1:')) {
+            throw new Error('QuotaExceededError: mid-handshake lockX write failed');
+          }
+          hsFailRaw[k] = v;
+        },
+        get length() {
+          return Object.keys(hsFailRaw).length;
+        },
+        key: (i) => Object.keys(hsFailRaw)[i] ?? null,
+      };
+      const hsFailRes = savePlanToStorage(
+        hsFailStorage,
+        applyOnChainProbeResult(
+          { ...basePlan, probeReference: hsFailRef, swapCompleted: true },
+          {
+            status: 'AMBIGUOUS',
+            signature: null,
+            slot: null,
+            detail: 'Must not write while peer holds live lock and handshake throws',
+            checkedAt: '2026-12-07T11:06:00.000Z',
+          },
+        ),
+      );
+      expect(hsFailRes.probeStatus).toBe('AMBIGUOUS');
+      expect(isTemporaryUnreadableAmbiguousLock(hsFailRes)).toBe(true);
+      expect(hsFailRaw[`takehome_fact_ambiguous_v1:${hsFailRef}`]).toBeUndefined();
+      expect(hsFailRaw[`takehome_fact_amb_slot_v1:${hsFailRef}:0`]).toBeUndefined();
+      expect(JSON.parse(hsFailRaw[hsFailDraftKey]!).probeStatus).toBe('PROBE_REQUIRED');
+
+      // 20b. R35 High #2: Across direct write AND all 3 recovery checkpoints (`existingAmbState`, `midAmbState`,
+      // `lateAmbState`), if `ambKey` recovers to `null` on read and `setItem(ambKey)` fails `QuotaExceededError`,
+      // `draftKey` MUST NEVER be written as `'AMBIGUOUS'`, and retrying once quota recovers MUST commit `ambKey`!
+      for (const throwReadsBeforeNull of [0, 6, 7, 8] as const) {
+        const quotaAmbRef = `5ZWj7a1f8tWkjBESHKgrLmXshuXxqeY9SYcfbshpA${throwReadsBeforeNull}W`;
+        const quotaAmbKey = `takehome_fact_ambiguous_v1:${quotaAmbRef}`;
+        const quotaDraftKey = buildDraftPlanSlotKey(swapRoute.routeKey, '3000000000', quotaAmbRef);
+        const quotaAmbRaw: Record<string, string> = {};
+        let ambReadsSoFar = 0;
+        let blockAmbWrites = true;
+        const quotaAmbStorage: StorageLike = {
+          getItem: (k) => {
+            if (k === quotaAmbKey && ambReadsSoFar < throwReadsBeforeNull) {
+              ambReadsSoFar += 1;
+              throw new Error('ReadError: transient ambKey outage before checkpoint recovery');
+            }
+            return k in quotaAmbRaw ? quotaAmbRaw[k]! : null;
+          },
+          setItem: (k, v) => {
+            if (
+              blockAmbWrites &&
+              (k.startsWith('takehome_fact_ambiguous_v1:') || k.startsWith('takehome_fact_amb_slot_v1:'))
+            ) {
+              throw new Error('QuotaExceededError: ambKey write blocked');
+            }
+            quotaAmbRaw[k] = v;
+          },
+          get length() {
+            return Object.keys(quotaAmbRaw).length;
+          },
+          key: (i) => Object.keys(quotaAmbRaw)[i] ?? null,
+        };
+        const unpersistedAmb = savePlanToStorage(
+          quotaAmbStorage,
+          applyOnChainProbeResult(
+            { ...basePlan, probeReference: quotaAmbRef, swapCompleted: true },
+            {
+              status: 'AMBIGUOUS',
+              signature: null,
+              slot: null,
+              detail: `Deferred ambiguous detail (throws=${throwReadsBeforeNull})`,
+              checkedAt: '2026-12-07T11:04:00.000Z',
+            },
+          ),
+        );
+        expect(unpersistedAmb.probeStatus).toBe('AMBIGUOUS');
+        expect(isTemporaryUnreadableAmbiguousLock(unpersistedAmb)).toBe(true);
+        expect(quotaAmbRaw[quotaAmbKey]).toBeUndefined();
+        expect(JSON.parse(quotaAmbRaw[quotaDraftKey]!).probeStatus).toBe('PROBE_REQUIRED');
+
+        // Once quota recovers, retrying `savePlanToStorage(storage, unpersistedAmb)` commits `ambKey` + `draftKey`!
+        blockAmbWrites = false;
+        const retriedCommitted = savePlanToStorage(quotaAmbStorage, unpersistedAmb);
+        expect(retriedCommitted.probeStatus).toBe('AMBIGUOUS');
+        expect(isTemporaryUnreadableAmbiguousLock(retriedCommitted)).toBe(false);
+        expect(retriedCommitted.probeDetail).toBe(
+          `Deferred ambiguous detail (throws=${throwReadsBeforeNull})`,
+        );
+        expect(quotaAmbRaw[quotaAmbKey]).toBeDefined();
+        expect(JSON.parse(quotaAmbRaw[quotaDraftKey]!).probeStatus).toBe('AMBIGUOUS');
+      }
+
+      // 20c. R35 High #3: Upgraded R33 (`c86a961`) store where quota allowed ONLY `takehome_fact_amb_item_v1`
+      // (with NO `ambKey`, NO `amb_slot`, AND NO `takehome_first_terminal_v1` marker!) MUST load as `AMBIGUOUS`
+      // AND block subsequent completion writes — while a fresh empty storage still uses 0 `storage.key()` calls!
+      const bareR33Ref = '5ZWj7a1f8tWkjBESHKgrLmXshuXxqeY9SYcfbshpAqPX';
+      const bareR33Raw: Record<string, string> = {
+        [buildDraftPlanSlotKey(swapRoute.routeKey, '3000000000', bareR33Ref)]: JSON.stringify({
+          ...basePlan,
+          probeReference: bareR33Ref,
+          swapCompleted: true,
+        }),
+        [`takehome_active_ref_v1:${slotKey}`]: bareR33Ref,
+        [`takehome_fact_amb_item_v1:${bareR33Ref}:00000001_deadbeef`]: JSON.stringify({
+          checkedAt: '2026-12-07T11:01:00.000Z',
+          detail: 'R33 bare amb_item witness without marker or primary ambKey',
+        }),
+      };
+      const bareR33Storage: StorageLike = {
+        getItem: (k) => (k in bareR33Raw ? bareR33Raw[k]! : null),
+        setItem: (k, v) => {
+          bareR33Raw[k] = v;
+        },
+        get length() {
+          return Object.keys(bareR33Raw).length;
+        },
+        key: (i) => Object.keys(bareR33Raw)[i] ?? null,
+      };
+      const bareR33Loaded = loadPlanForSlot(bareR33Storage, swapRoute.routeKey, '3000000000');
+      expect(bareR33Loaded?.probeStatus).toBe('AMBIGUOUS');
+      expect(bareR33Loaded?.probeCheckedAt).toBe('2026-12-07T11:01:00.000Z');
+      expect(bareR33Loaded?.probeDetail).toBe(
+        'R33 bare amb_item witness without marker or primary ambKey',
+      );
+      const blockedByBareR33 = savePlanToStorage(bareR33Storage, {
+        ...donePlan,
+        probeReference: bareR33Ref,
+        remainderCompletedAt: '2026-12-07T11:10:00.000Z',
+      });
+      expect(blockedByBareR33.probeStatus).toBe('AMBIGUOUS');
+      expect(blockedByBareR33.remainderCompletedAt).toBeNull();
+      expect(getCompletedFlowTimestamp(bareR33Storage, bareR33Ref)).toBeNull();
+
+      // Verify brand-new empty storage normal draft save + load STILL makes 0 `storage.key()` calls!
+      const freshDraftRaw: Record<string, string> = {};
+      let freshKeyCalls = 0;
+      const freshDraftStorage: StorageLike = {
+        getItem: (k) => (k in freshDraftRaw ? freshDraftRaw[k]! : null),
+        setItem: (k, v) => {
+          freshDraftRaw[k] = v;
+        },
+        get length() {
+          return Object.keys(freshDraftRaw).length;
+        },
+        key: (i) => {
+          freshKeyCalls += 1;
+          return Object.keys(freshDraftRaw)[i] ?? null;
+        },
+      };
+      savePlanToStorage(freshDraftStorage, basePlan);
+      expect(loadPlanForSlot(freshDraftStorage, swapRoute.routeKey, '3000000000')?.probeReference).toBe(
+        PROBE_REF,
+      );
+      expect(freshKeyCalls).toBe(0);
+
+      // 20d. R35 Medium #4: Two overlapping completion writes reading the same initial `takehome_plan_v5_index`
+      // on an adapter whose `key()` throws (and quota allows ONLY `done_plan_v6` + `takehome_plan_v5_index`)
+      // MUST preserve BOTH entries when queried unhinted from a brand-new adapter wrapper!
+      const idxRaceRefA = '5ZWj7a1f8tWkjBESHKgrLmXshuXxqeY9SYcfbshpAqPY';
+      const idxRaceRefB = '5ZWj7a1f8tWkjBESHKgrLmXshuXxqeY9SYcfbshpAqPZ';
+      const idxRaceDoneKeyA = buildDonePlanSlotKey(swapRoute.routeKey, '3000000000', idxRaceRefA);
+      const idxRaceDoneKeyB = buildDonePlanSlotKey('okex_usdc_eur', '500000000', idxRaceRefB);
+      const idxRaceRaw: Record<string, string> = {};
+      let interleavedSecondDone = false;
+      const makeStrictIdxAdapter = (interleaveOnFirstIndexSet: boolean): StorageLike => ({
+        getItem: (k) => (k in idxRaceRaw ? idxRaceRaw[k]! : null),
+        setItem: (k, v) => {
+          if (k !== idxRaceDoneKeyA && k !== idxRaceDoneKeyB && k !== 'takehome_plan_v5_index') {
+            throw new Error('QuotaExceededError: strict done_plan_v6 + fallback index only');
+          }
+          if (interleaveOnFirstIndexSet && !interleavedSecondDone && k === 'takehome_plan_v5_index') {
+            interleavedSecondDone = true;
+            // Writer B completes synchronously right as Writer A attempts its initial index write!
+            savePlanToStorage(makeStrictIdxAdapter(false), {
+              ...donePlan,
+              routeKey: 'okex_usdc_eur',
+              inputAmountAtomic: '500000000',
+              probeReference: idxRaceRefB,
+              remainderCompletedAt: '2026-12-07T11:09:00.000Z',
+            });
+          }
+          idxRaceRaw[k] = v;
+        },
+        get length() {
+          return Object.keys(idxRaceRaw).length;
+        },
+        key: () => {
+          throw new Error('SecurityError: storage.key() blocked');
+        },
+      });
+      savePlanToStorage(makeStrictIdxAdapter(true), {
+        ...donePlan,
+        probeReference: idxRaceRefA,
+        remainderCompletedAt: '2026-12-07T11:08:00.000Z',
+      });
+      expect(interleavedSecondDone).toBe(true);
+      // Brand-new adapter wrapper (empty WeakMap) MUST resolve BOTH unhinted completion timestamps!
+      const freshQueryAdapter = makeStrictIdxAdapter(false);
+      expect(getCompletedFlowTimestamp(freshQueryAdapter, idxRaceRefA)).toBe('2026-12-07T11:08:00.000Z');
+      expect(getCompletedFlowTimestamp(freshQueryAdapter, idxRaceRefB)).toBe('2026-12-07T11:09:00.000Z');
+
+      // 20d(ii): Two concurrent `node:worker_threads` Workers completing distinct flows on a SharedArrayBuffer
+      // storage whose `key()` throws (and quota blocks direct `completed_flow_v1`/`completed_plan_v1`/`fact_done_ts`)
+      // MUST preserve BOTH entries in `takehome_plan_v5_index` when queried from a fresh main-thread adapter!
+      const idxSab = new SharedArrayBuffer(256 * 1024);
+      const idxCtrl = new Int32Array(idxSab, 0, 8);
+      const wIdxRef1 = '5ZWj7a1f8tWkjBESHKgrLmXshuXxqeY9SYcfbshpAqQ1';
+      const wIdxRef2 = '5ZWj7a1f8tWkjBESHKgrLmXshuXxqeY9SYcfbshpAqQ2';
+      const idxWorkerScript = `
+        import { workerData, parentPort } from 'node:worker_threads';
+        import { savePlanToStorage } from ${JSON.stringify(planStoragePath)};
+
+        const { sab, planToSave } = workerData;
+        const ctrl = new Int32Array(sab, 0, 8);
+        const dataBytes = new Uint8Array(sab, 32);
+        const enc = new TextEncoder();
+        const dec = new TextDecoder();
+
+        function withSpin(fn) {
+          while (Atomics.compareExchange(ctrl, 0, 0, 1) !== 0) {}
+          try {
+            return fn();
+          } finally {
+            Atomics.store(ctrl, 0, 0);
+          }
+        }
+        function readMap() {
+          const len = ctrl[1];
+          if (len === 0) return {};
+          return JSON.parse(dec.decode(dataBytes.slice(0, len)));
+        }
+        function writeMap(obj) {
+          const bytes = enc.encode(JSON.stringify(obj));
+          dataBytes.set(bytes, 0);
+          ctrl[1] = bytes.byteLength;
+        }
+
+        const storage = {
+          getItem(k) {
+            return withSpin(() => {
+              const m = readMap();
+              return Object.prototype.hasOwnProperty.call(m, k) ? m[k] : null;
+            });
+          },
+          setItem(k, v) {
+            if (
+              k.startsWith('takehome_completed_flow_v1:') ||
+              k.startsWith('takehome_completed_plan_v1:') ||
+              k.startsWith('takehome_fact_done_ts_v1:') ||
+              k === 'takehome_completed_cashout_flows_v1'
+            ) {
+              throw new Error('QuotaExceededError: only done_plan_v6 + fallback index + lock keys fit');
+            }
+            withSpin(() => {
+              const m = readMap();
+              m[k] = String(v);
+              writeMap(m);
+            });
+          },
+          get length() {
+            return withSpin(() => Object.keys(readMap()).length);
+          },
+          key() {
+            throw new Error('SecurityError: storage.key() blocked');
+          },
+        };
+
+        Atomics.add(ctrl, 2, 1);
+        Atomics.notify(ctrl, 2);
+        while (Atomics.load(ctrl, 3) === 0) {
+          Atomics.wait(ctrl, 3, 0, 50);
+        }
+        savePlanToStorage(storage, planToSave);
+        parentPort.postMessage({ ok: true });
+      `;
+
+      const spawnDoneIdxWorker = (planToSave: SafeCashoutPlan) =>
+        new Promise<{ ok: boolean }>((resolve, reject) => {
+          const w = new Worker(idxWorkerScript, {
+            eval: true,
+            execArgv: ['--import', 'tsx'],
+            workerData: { sab: idxSab, planToSave },
+          });
+          w.once('message', (m) => {
+            void w.terminate();
+            resolve(m);
+          });
+          w.once('error', (e) => {
+            void w.terminate();
+            reject(e);
+          });
+        });
+
+      const pIdx1 = spawnDoneIdxWorker({
+        ...donePlan,
+        probeReference: wIdxRef1,
+        remainderCompletedAt: '2026-12-07T11:08:00.000Z',
+      });
+      const pIdx2 = spawnDoneIdxWorker({
+        ...donePlan,
+        routeKey: 'okex_usdc_eur',
+        inputAmountAtomic: '500000000',
+        probeReference: wIdxRef2,
+        remainderCompletedAt: '2026-12-07T11:09:00.000Z',
+      });
+      const idxDeadline = Date.now() + 10_000;
+      while (Atomics.load(idxCtrl, 2) < 2 && Date.now() < idxDeadline) {
+        await new Promise((r) => setTimeout(r, 10));
+      }
+      Atomics.store(idxCtrl, 3, 1);
+      Atomics.notify(idxCtrl, 3);
+      await Promise.all([pIdx1, pIdx2]);
+
+      const idxFinalMap = JSON.parse(
+        new TextDecoder().decode(new Uint8Array(idxSab, 32, idxCtrl[1])),
+      ) as Record<string, string>;
+      const freshMainIdxReader: StorageLike = {
+        getItem: (k) => (k in idxFinalMap ? idxFinalMap[k]! : null),
+        setItem: (k, v) => {
+          idxFinalMap[k] = v;
+        },
+        get length() {
+          return Object.keys(idxFinalMap).length;
+        },
+        key: () => {
+          throw new Error('SecurityError: storage.key() blocked');
+        },
+      };
+      expect(getCompletedFlowTimestamp(freshMainIdxReader, wIdxRef1)).toBe('2026-12-07T11:08:00.000Z');
+      expect(getCompletedFlowTimestamp(freshMainIdxReader, wIdxRef2)).toBe('2026-12-07T11:09:00.000Z');
+      expect(JSON.parse(idxFinalMap['takehome_plan_v5_index']!)).toEqual(
+        expect.arrayContaining([
+          buildDonePlanSlotKey(swapRoute.routeKey, '3000000000', wIdxRef1),
+          buildDonePlanSlotKey('okex_usdc_eur', '500000000', wIdxRef2),
+        ]),
+      );
+    },
+    25_000,
+  );
 });
