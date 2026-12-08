@@ -1,3 +1,5 @@
+import { Worker } from 'node:worker_threads';
+import { fileURLToPath } from 'node:url';
 import { describe, expect, it, vi } from 'vitest';
 import {
   applyCompletedTombstone,
@@ -4938,5 +4940,418 @@ describe('TakeHome R4 regression suite — plan storage, quote matching, shared 
     );
     expect(reAdjudicatedSave.probeStatus).toBe('CREDIT_USER_ATTESTED');
     expect(reAdjudicatedSave.remainderCompletedAt).toBe('2026-12-07T11:08:00.000Z');
+
+    // 19a. R34 High #1: Brand-new `AMBIGUOUS` save where `ambKey` is genuinely absent (`null`) on disk and throws
+    // transiently on read #1 inside `tryCommitAmbiguousFact` (or recovers at `savePlanToStorage` checkpoint) MUST
+    // still durably persist `ambKey`, `amb_slot:0`, and `AMBIGUOUS` marker so a subsequent completion CANNOT win!
+    const absentRecoverRef = '5ZWj7a1f8tWkjBESHKgrLmXshuXxqeY9SYcfbshpAqPK';
+    const absentRecoverAmbKey = `takehome_fact_ambiguous_v1:${absentRecoverRef}`;
+    const absentRecoverRaw: Record<string, string> = {};
+    let threwFirstAbsentAmbRead = false;
+    const absentRecoverStorage: StorageLike = {
+      getItem: (k) => {
+        if (
+          !threwFirstAbsentAmbRead &&
+          k === absentRecoverAmbKey &&
+          (new Error().stack ?? '').includes('tryCommitAmbiguousFact')
+        ) {
+          threwFirstAbsentAmbRead = true;
+          throw new Error('ReadError: transient 1st getItem(ambKey) failure when ambKey is absent');
+        }
+        return k in absentRecoverRaw ? absentRecoverRaw[k]! : null;
+      },
+      setItem: (k, v) => {
+        absentRecoverRaw[k] = v;
+      },
+      get length() {
+        return Object.keys(absentRecoverRaw).length;
+      },
+      key: (i) => Object.keys(absentRecoverRaw)[i] ?? null,
+    };
+    const committedAfterAbsentRecover = savePlanToStorage(
+      absentRecoverStorage,
+      applyOnChainProbeResult(
+        { ...baseA, probeReference: absentRecoverRef, swapCompleted: true },
+        {
+          status: 'AMBIGUOUS',
+          signature: null,
+          slot: null,
+          detail: 'Durable ambiguous lock after transient absent read error',
+          checkedAt: '2026-12-07T11:03:00.000Z',
+        },
+      ),
+    );
+    expect(threwFirstAbsentAmbRead).toBe(true);
+    expect(committedAfterAbsentRecover.probeStatus).toBe('AMBIGUOUS');
+    expect(committedAfterAbsentRecover.probeDetail).toBe(
+      'Durable ambiguous lock after transient absent read error',
+    );
+    expect(absentRecoverRaw[absentRecoverAmbKey]).toBeDefined();
+    expect(absentRecoverRaw[`takehome_fact_amb_slot_v1:${absentRecoverRef}:0`]).toBeDefined();
+    expect(absentRecoverRaw[`takehome_first_terminal_v1:${absentRecoverRef}`]).toBe('AMBIGUOUS');
+    const blockedSubsequentComplete = savePlanToStorage(absentRecoverStorage, {
+      ...doneA,
+      probeReference: absentRecoverRef,
+      remainderCompletedAt: '2026-12-07T11:10:00.000Z',
+    });
+    expect(blockedSubsequentComplete.probeStatus).toBe('AMBIGUOUS');
+    expect(blockedSubsequentComplete.remainderCompletedAt).toBeNull();
+    expect(getCompletedFlowTimestamp(absentRecoverStorage, absentRecoverRef)).toBeNull();
+
+    // 19a(ii): `ambKey` throws throughout initial `tryCommitAmbiguousFact` and recovers to `null` at `existingAmbState`
+    const checkpointRecoverRef = '5ZWj7a1f8tWkjBESHKgrLmXshuXxqeY9SYcfbshpAqPL';
+    const checkpointRecoverAmbKey = `takehome_fact_ambiguous_v1:${checkpointRecoverRef}`;
+    const checkpointRecoverRaw: Record<string, string> = {};
+    let checkpointAmbThrows = 0;
+    const checkpointRecoverStorage: StorageLike = {
+      getItem: (k) => {
+        if (k === checkpointRecoverAmbKey && checkpointAmbThrows < 6) {
+          checkpointAmbThrows += 1;
+          throw new Error('ReadError: transient outage throughout initial tryCommitAmbiguousFact');
+        }
+        return k in checkpointRecoverRaw ? checkpointRecoverRaw[k]! : null;
+      },
+      setItem: (k, v) => {
+        checkpointRecoverRaw[k] = v;
+      },
+      get length() {
+        return Object.keys(checkpointRecoverRaw).length;
+      },
+      key: (i) => Object.keys(checkpointRecoverRaw)[i] ?? null,
+    };
+    const checkpointCommitted = savePlanToStorage(
+      checkpointRecoverStorage,
+      applyOnChainProbeResult(
+        { ...baseA, probeReference: checkpointRecoverRef, swapCompleted: true },
+        {
+          status: 'AMBIGUOUS',
+          signature: null,
+          slot: null,
+          detail: 'Committed on savePlanToStorage recovery checkpoint',
+          checkedAt: '2026-12-07T11:04:00.000Z',
+        },
+      ),
+    );
+    expect(checkpointCommitted.probeStatus).toBe('AMBIGUOUS');
+    expect(checkpointCommitted.probeDetail).toBe('Committed on savePlanToStorage recovery checkpoint');
+    expect(checkpointRecoverRaw[checkpointRecoverAmbKey]).toBeDefined();
+    expect(checkpointRecoverRaw[`takehome_first_terminal_v1:${checkpointRecoverRef}`]).toBe('AMBIGUOUS');
+
+    // 19a(iii): Non-enumerable `{ getItem, setItem }` adapter (no `key`/`length`) where `ambKey` throws on 1st read
+    // inside `tryCommitAmbiguousFact` (`ambAlreadyExistsUnreadable = true`) and recovers to `null` on `reAdjudicateUnreadableAmb`!
+    const nonEnumAbsentRef = '5ZWj7a1f8tWkjBESHKgrLmXshuXxqeY9SYcfbshpAqPS';
+    const nonEnumAbsentAmbKey = `takehome_fact_ambiguous_v1:${nonEnumAbsentRef}`;
+    const nonEnumAbsentRaw: Record<string, string> = {};
+    let threwNonEnumAbsentOnce = false;
+    const nonEnumAbsentStorage: StorageLike = {
+      getItem: (k) => {
+        if (
+          !threwNonEnumAbsentOnce &&
+          k === nonEnumAbsentAmbKey &&
+          (new Error().stack ?? '').includes('tryCommitAmbiguousFact')
+        ) {
+          threwNonEnumAbsentOnce = true;
+          throw new Error('ReadError: non-enumerable transient 1st ambKey read failure');
+        }
+        return k in nonEnumAbsentRaw ? nonEnumAbsentRaw[k]! : null;
+      },
+      setItem: (k, v) => {
+        nonEnumAbsentRaw[k] = v;
+      },
+    };
+    const nonEnumCommitted = savePlanToStorage(
+      nonEnumAbsentStorage,
+      applyOnChainProbeResult(
+        { ...baseA, probeReference: nonEnumAbsentRef, swapCompleted: true },
+        {
+          status: 'AMBIGUOUS',
+          signature: null,
+          slot: null,
+          detail: 'Non-enumerable recovered-absent durable lock',
+          checkedAt: '2026-12-07T11:04:30.000Z',
+        },
+      ),
+    );
+    expect(threwNonEnumAbsentOnce).toBe(true);
+    expect(nonEnumCommitted.probeStatus).toBe('AMBIGUOUS');
+    expect(nonEnumCommitted.probeDetail).toBe('Non-enumerable recovered-absent durable lock');
+    expect(nonEnumAbsentRaw[nonEnumAbsentAmbKey]).toBeDefined();
+    expect(nonEnumAbsentRaw[`takehome_fact_amb_slot_v1:${nonEnumAbsentRef}:0`]).toBeDefined();
+    expect(nonEnumAbsentRaw[`takehome_first_terminal_v1:${nonEnumAbsentRef}`]).toBe('AMBIGUOUS');
+
+    // 19b. R34 High #2: Real two-OS-thread (`node:worker_threads`) concurrency over a SharedArrayBuffer-backed
+    // `StorageLike` adapter where both workers start on a simultaneous `Atomics.wait` barrier and contend on
+    // `withCrossWorkerAmbLock` (Lamport 1987 Fast Mutual Exclusion): `ambKey` and `amb_slot:0` MUST NEVER be
+    // overwritten by the second worker, and BOTH workers MUST return the exact same winning `checkedAt` & `detail`!
+    const sab = new SharedArrayBuffer(256 * 1024);
+    const sabCtrl = new Int32Array(sab, 0, 8); // [0]=spinlock, [1]=byteLen, [2]=readyCount, [3]=goFlag
+    const planStorageFileUrl = new URL('../plan-storage.ts', import.meta.url);
+    const planStoragePath = fileURLToPath(planStorageFileUrl);
+    const realThreadRef = '5ZWj7a1f8tWkjBESHKgrLmXshuXxqeY9SYcfbshpAqPM';
+    const workerScript = `
+      import { workerData, parentPort } from 'node:worker_threads';
+      import { savePlanToStorage } from ${JSON.stringify(planStoragePath)};
+
+      const { sab, planToSave, delayInAmbSetMs } = workerData;
+      const ctrl = new Int32Array(sab, 0, 8);
+      const dataBytes = new Uint8Array(sab, 32);
+      const enc = new TextEncoder();
+      const dec = new TextDecoder();
+
+      function withSabSpin(fn) {
+        while (Atomics.compareExchange(ctrl, 0, 0, 1) !== 0) {
+          // spin
+        }
+        try {
+          return fn();
+        } finally {
+          Atomics.store(ctrl, 0, 0);
+        }
+      }
+      function readMap() {
+        const len = ctrl[1];
+        if (len === 0) return {};
+        return JSON.parse(dec.decode(dataBytes.slice(0, len)));
+      }
+      function writeMap(obj) {
+        const bytes = enc.encode(JSON.stringify(obj));
+        dataBytes.set(bytes, 0);
+        ctrl[1] = bytes.byteLength;
+      }
+
+      const sharedStorage = {
+        getItem(k) {
+          return withSabSpin(() => {
+            const m = readMap();
+            return Object.prototype.hasOwnProperty.call(m, k) ? m[k] : null;
+          });
+        },
+        setItem(k, v) {
+          if (delayInAmbSetMs > 0 && k.startsWith('takehome_fact_ambiguous_v1:')) {
+            const end = Date.now() + delayInAmbSetMs;
+            while (Date.now() < end) {
+              // Hold inside critical section between setItem(ambKey) and recordAmbSlotWitness
+              // so Worker 2 hits live Lamport lock contention and MUST wait rather than clobbering amb_slot:0!
+            }
+          }
+          withSabSpin(() => {
+            const m = readMap();
+            m[k] = String(v);
+            writeMap(m);
+          });
+        },
+        get length() {
+          return withSabSpin(() => Object.keys(readMap()).length);
+        },
+        key(i) {
+          return withSabSpin(() => Object.keys(readMap())[i] ?? null);
+        },
+      };
+
+      Atomics.add(ctrl, 2, 1);
+      Atomics.notify(ctrl, 2);
+      while (Atomics.load(ctrl, 3) === 0) {
+        Atomics.wait(ctrl, 3, 0, 50);
+      }
+
+      const saved = savePlanToStorage(sharedStorage, planToSave);
+      parentPort.postMessage({
+        probeStatus: saved.probeStatus,
+        probeCheckedAt: saved.probeCheckedAt,
+        probeDetail: saved.probeDetail,
+      });
+    `;
+
+    const spawnAmbWorker = (detail: string, checkedAt: string, delayInAmbSetMs: number) =>
+      new Promise<{ probeStatus: string; probeCheckedAt: string | null; probeDetail: string | null }>(
+        (resolve, reject) => {
+          const planToSave = applyOnChainProbeResult(
+            { ...baseA, probeReference: realThreadRef, swapCompleted: true },
+            {
+              status: 'AMBIGUOUS',
+              signature: null,
+              slot: null,
+              detail,
+              checkedAt,
+            },
+          );
+          const w = new Worker(workerScript, {
+            eval: true,
+            execArgv: ['--import', 'tsx'],
+            workerData: {
+              sab,
+              planToSave,
+              delayInAmbSetMs,
+            },
+          });
+          w.once('message', (msg) => {
+            void w.terminate();
+            resolve(msg);
+          });
+          w.once('error', (err) => {
+            void w.terminate();
+            reject(err);
+          });
+        },
+      );
+
+    const pW1 = spawnAmbWorker('Worker-Thread-1 detail (11:02)', '2026-12-07T11:02:00.000Z', 40);
+    const pW2 = spawnAmbWorker('Worker-Thread-2 detail (11:06)', '2026-12-07T11:06:00.000Z', 0);
+    let workerFailure: unknown = null;
+    pW1.catch((e) => {
+      workerFailure = e;
+    });
+    pW2.catch((e) => {
+      workerFailure = e;
+    });
+    const waitReadyDeadline = Date.now() + 10_000;
+    while (Atomics.load(sabCtrl, 2) < 2 && workerFailure === null && Date.now() < waitReadyDeadline) {
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    if (workerFailure !== null) {
+      throw workerFailure;
+    }
+    expect(Atomics.load(sabCtrl, 2)).toBe(2);
+    Atomics.store(sabCtrl, 3, 1);
+    Atomics.notify(sabCtrl, 3);
+
+    const [resW1, resW2] = await Promise.all([pW1, pW2]);
+    const finalSabJson = new TextDecoder().decode(new Uint8Array(sab, 32, sabCtrl[1]));
+    const finalSabMap = JSON.parse(finalSabJson) as Record<string, string>;
+    const slot0Fact = JSON.parse(finalSabMap[`takehome_fact_amb_slot_v1:${realThreadRef}:0`]!) as {
+      checkedAt: string;
+      detail: string;
+    };
+    expect(finalSabMap[`takehome_fact_amb_slot_v1:${realThreadRef}:1`]).toBeUndefined();
+    expect(resW1.probeStatus).toBe('AMBIGUOUS');
+    expect(resW2.probeStatus).toBe('AMBIGUOUS');
+    expect(resW1.probeDetail).toBe(slot0Fact.detail);
+    expect(resW2.probeDetail).toBe(slot0Fact.detail);
+    expect(resW1.probeCheckedAt).toBe(slot0Fact.checkedAt);
+    expect(resW2.probeCheckedAt).toBe(slot0Fact.checkedAt);
+    expect(JSON.parse(finalSabMap[`takehome_fact_ambiguous_v1:${realThreadRef}`]!).detail).toBe(
+      slot0Fact.detail,
+    );
+
+    // 19c. R34 Medium #3: (i) `length` works while `key(i)` throws + quota allows ONLY `done_plan_v6` and
+    // `takehome_plan_v5_index`; (ii) `key(i)` returns duplicate keys with unchanged `length` — a fresh wrapper
+    // object (empty WeakMap) calling unhinted `getCompletedFlowTimestamp` MUST still find `'11:08'` via fallback index!
+    const keyThrowIdxRef = '5ZWj7a1f8tWkjBESHKgrLmXshuXxqeY9SYcfbshpAqPN';
+    const keyThrowIdxDoneKey = buildDonePlanSlotKey(swapRoute.routeKey, '3000000000', keyThrowIdxRef);
+    const keyThrowIdxRaw: Record<string, string> = {};
+    const makeKeyThrowIdxAdapter = (): StorageLike => ({
+      getItem: (k) => (k in keyThrowIdxRaw ? keyThrowIdxRaw[k]! : null),
+      setItem: (k, v) => {
+        if (k !== keyThrowIdxDoneKey && k !== 'takehome_plan_v5_index') {
+          throw new Error('QuotaExceededError: only doneKey and fallback index fit');
+        }
+        keyThrowIdxRaw[k] = v;
+      },
+      get length() {
+        return Object.keys(keyThrowIdxRaw).length;
+      },
+      key: () => {
+        throw new Error('SecurityError: storage.key() blocked while length works');
+      },
+    });
+    savePlanToStorage(makeKeyThrowIdxAdapter(), { ...doneA, probeReference: keyThrowIdxRef });
+    expect(keyThrowIdxRaw['takehome_plan_v5_index']).toContain(keyThrowIdxDoneKey);
+    // Query through a brand-new adapter instance so `ADAPTER_KNOWN_SLOT_KEYS` WeakMap has zero entries!
+    expect(getCompletedFlowTimestamp(makeKeyThrowIdxAdapter(), keyThrowIdxRef)).toBe(
+      '2026-12-07T11:08:00.000Z',
+    );
+
+    const dupKeyIdxRef = '5ZWj7a1f8tWkjBESHKgrLmXshuXxqeY9SYcfbshpAqPP';
+    const dupKeyIdxDoneKey = buildDonePlanSlotKey(swapRoute.routeKey, '3000000000', dupKeyIdxRef);
+    const dupKeyIdxRaw: Record<string, string> = {
+      dummy_key_0: '1',
+      [dupKeyIdxDoneKey]: JSON.stringify({
+        ...doneA,
+        probeReference: dupKeyIdxRef,
+        remainderCompletedAt: '2026-12-07T11:08:00.000Z',
+      }),
+      takehome_plan_v5_index: JSON.stringify([dupKeyIdxDoneKey]),
+    };
+    const dupKeyAdapter: StorageLike = {
+      getItem: (k) => (k in dupKeyIdxRaw ? dupKeyIdxRaw[k]! : null),
+      setItem: (k, v) => {
+        dupKeyIdxRaw[k] = v;
+      },
+      get length() {
+        return 3;
+      },
+      // Buggy custom `key(i)` returns `'dummy_key_0'` for all indices 0..2 (duplicate keys, never null, stable length)!
+      key: () => 'dummy_key_0',
+    };
+    expect(getCompletedFlowTimestamp(dupKeyAdapter, dupKeyIdxRef)).toBe('2026-12-07T11:08:00.000Z');
+
+    // 19d. R34 Medium #4: Read-only upgrade compatibility for R33 (`c86a961`) stores containing legacy
+    // `takehome_fact_amb_item_v1:<ref>:<seq>:<hash>` witnesses where primary `ambKey` held a second writer's
+    // value before healing hit quota (and no `amb_slot` exists yet)!
+    const makeEnumerableStorage = (initial: Record<string, string>): StorageLike => {
+      const store = { ...initial };
+      return {
+        getItem: (k) => (k in store ? store[k]! : null),
+        setItem: (k, v) => {
+          store[k] = v;
+        },
+        get length() {
+          return Object.keys(store).length;
+        },
+        key: (i) => Object.keys(store)[i] ?? null,
+      };
+    };
+    const legacyR33Ref = '5ZWj7a1f8tWkjBESHKgrLmXshuXxqeY9SYcfbshpAqPQ';
+    const legacyR33Storage = makeEnumerableStorage({
+      [buildDraftPlanSlotKey(swapRoute.routeKey, '3000000000', legacyR33Ref)]: JSON.stringify({
+        ...baseA,
+        probeReference: legacyR33Ref,
+        swapCompleted: true,
+      }),
+      [`takehome_active_ref_v1:${slotKey}`]: legacyR33Ref,
+      [`takehome_first_terminal_v1:${legacyR33Ref}`]: 'AMBIGUOUS',
+      [`takehome_fact_ambiguous_v1:${legacyR33Ref}`]: JSON.stringify({
+        checkedAt: '2026-12-07T11:06:00.000Z',
+        detail: 'Second writer unhealed primary ambKey from R33',
+      }),
+      [`takehome_fact_amb_item_v1:${legacyR33Ref}:00000001:deadbeef`]: JSON.stringify({
+        checkedAt: '2026-12-07T11:02:00.000Z',
+        detail: 'First writer R33 legacy amb_item witness',
+      }),
+      [`takehome_fact_amb_item_v1:${legacyR33Ref}:00000002:cafebabe`]: JSON.stringify({
+        checkedAt: '2026-12-07T11:06:00.000Z',
+        detail: 'Second writer R33 legacy amb_item witness',
+      }),
+    });
+    const upgradedR33Loaded = loadPlanForSlot(legacyR33Storage, swapRoute.routeKey, '3000000000');
+    expect(upgradedR33Loaded?.probeStatus).toBe('AMBIGUOUS');
+    expect(upgradedR33Loaded?.probeCheckedAt).toBe('2026-12-07T11:02:00.000Z');
+    expect(upgradedR33Loaded?.probeDetail).toBe('First writer R33 legacy amb_item witness');
+
+    // 19d(ii): R33 store where `ambKey` itself hit quota and ONLY `takehome_fact_amb_item_v1` + `first_terminal` landed!
+    const legacyR33ItemOnlyRef = '5ZWj7a1f8tWkjBESHKgrLmXshuXxqeY9SYcfbshpAqPR';
+    const legacyR33ItemOnlyStorage = makeEnumerableStorage({
+      [buildDraftPlanSlotKey(swapRoute.routeKey, '3000000000', legacyR33ItemOnlyRef)]: JSON.stringify({
+        ...baseA,
+        probeReference: legacyR33ItemOnlyRef,
+        swapCompleted: true,
+      }),
+      [`takehome_active_ref_v1:${slotKey}`]: legacyR33ItemOnlyRef,
+      [`takehome_first_terminal_v1:${legacyR33ItemOnlyRef}`]: 'AMBIGUOUS_PENDING',
+      [`takehome_fact_amb_item_v1:${legacyR33ItemOnlyRef}:00000001:deadbeef`]: JSON.stringify({
+        checkedAt: '2026-12-07T11:01:00.000Z',
+        detail: 'Quota-surviving R33 legacy amb_item without primary ambKey',
+      }),
+    });
+    const upgradedR33ItemOnlyLoaded = loadPlanForSlot(
+      legacyR33ItemOnlyStorage,
+      swapRoute.routeKey,
+      '3000000000',
+    );
+    expect(upgradedR33ItemOnlyLoaded?.probeStatus).toBe('AMBIGUOUS');
+    expect(upgradedR33ItemOnlyLoaded?.probeCheckedAt).toBe('2026-12-07T11:01:00.000Z');
+    expect(upgradedR33ItemOnlyLoaded?.probeDetail).toBe(
+      'Quota-surviving R33 legacy amb_item without primary ambKey',
+    );
   });
 });
